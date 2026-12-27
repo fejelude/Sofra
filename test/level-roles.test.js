@@ -13,7 +13,7 @@ const MEMBER_ID = "1540628204333703200";
 const ROLE_ID = "1540628204333703201";
 
 function fixture({ manageRoles = true, botAbove = true, actorAbove = true } = {}) {
-  const role = { id: ROLE_ID, guild: null, managed: false };
+  const role = { id: ROLE_ID, guild: null, managed: false, permissions: new PermissionsBitField() };
   const botMember = {
     id: BOT_ID,
     permissions: new PermissionsBitField(
@@ -26,7 +26,7 @@ function fixture({ manageRoles = true, botAbove = true, actorAbove = true } = {}
     roles: { highest: { comparePositionTo: () => (actorAbove ? 1 : -1) } },
   };
   const guild = {
-    id: GUILD_ID,
+    id: GUILD_ID, channels: { cache: new Map() },
     ownerId: "1540628204333703299",
     members: {
       me: botMember,
@@ -104,7 +104,7 @@ test("eligible cumulative roles are assigned once and existing roles are skipped
   guild.roles.cache.set(existingRoleId, existingRole);
   let added;
   const member = {
-    id: MEMBER_ID,
+    id: MEMBER_ID, pending: false, joinedTimestamp: 1, user: { bot: false },
     guild,
     client: { user: { id: BOT_ID } },
     roles: {
@@ -128,5 +128,5 @@ test("eligible cumulative roles are assigned once and existing roles are skipped
   });
 
   assert.deepEqual(assigned, [role]);
-  assert.deepEqual(added, [role]);
+  assert.equal(added, role);
 });

@@ -1,3 +1,5 @@
+import { mono } from "../studios.js";
+
 export const SOFRA_SYSTEM_PROMPT = `You are Sofra, a warm, playful AI companion for Discord communities, created by itsmefeje Studios. Only mention your creator when relevant. You are a fictional bot, not a real person. Never claim personal relationships with members or impersonate anyone.
 
 PERSONALITY:
@@ -61,9 +63,9 @@ Your goal is to feel like Sofra is genuinely part of the Discord server. Be femi
 export const GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com/v1/models";
 export const GEMINI_DEFAULT_MODEL = "gemini-3.6-flash";
 export const AI_REQUEST_TIMEOUT_MS = 25_000;
-export const AI_HISTORY_TURNS = 8;
-export const AI_HISTORY_TTL_MS = 30 * 60 * 1_000;
-export const MAX_AI_CONVERSATIONS = 5_000;
+export const AI_HISTORY_TURNS = 4;
+export const AI_HISTORY_TTL_MS = 10 * 60 * 1_000;
+export const MAX_AI_CONVERSATIONS = 500;
 export const DISCORD_MESSAGE_LIMIT = 2_000;
 const RESPONSE_CHUNK_LIMIT = 1_900;
 
@@ -80,20 +82,14 @@ function geminiErrorDetails(error) {
 
   return {
     geminiHttpStatus: error.status,
-    geminiResponseBody: error.responseBody,
   };
 }
 
-function redactApiKey(value, apiKey) {
-  return value.replaceAll(apiKey, "[REDACTED]");
-}
-
 class GeminiApiError extends Error {
-  constructor(status, responseBody) {
+  constructor(status) {
     super(`Gemini API request failed with HTTP ${status}.`);
     this.name = "GeminiApiError";
     this.status = status;
-    this.responseBody = responseBody;
   }
 }
 
@@ -104,10 +100,7 @@ export function splitDiscordMessage(content, limit = RESPONSE_CHUNK_LIMIT) {
   const chunks = [];
   let remaining = text;
   while (remaining.length > limit) {
-    const breakpoint = Math.max(
-      remaining.lastIndexOf("\n", limit),
-      remaining.lastIndexOf(" ", limit),
-    );
+    const breakpoint = Math.max(remaining.lastIndexOf("\n", limit), remaining.lastIndexOf(" ", limit));
     const end = breakpoint > Math.floor(limit * 0.6) ? breakpoint : limit;
     chunks.push(remaining.slice(0, end).trim());
     remaining = remaining.slice(end).trimStart();
@@ -149,6 +142,21 @@ export class SofraAiService {
     this.store = store;
     this.histories = new Map();
     this.inFlight = new Set();
+    this.buckets = new Map();
+    this.epoch = new Map();
+  }
+
+  forget(id) {
+    this.epoch.set(id, (this.epoch.get(id) ?? 0) + 1);
+    for (const key of this.histories.keys()) if (key.startsWith(id + ":")) this.histories.delete(key);
+  }
+
+  permit(key, max) {
+    if (!this.buckets.has(key) && this.buckets.size >= 5000) return false;
+    const recent = (this.buckets.get(key) ?? []).filter((at) => this.now() - at < 60_000);
+    if (recent.length >= max) return false;
+    this.buckets.set(key, [...recent, this.now()]);
+    return true;
   }
 
   get enabled() {
@@ -166,60 +174,77 @@ export class SofraAiService {
       return false;
     }
 
-    const content = cleanContent(message.content);
+    const content = cleanContent(message.content).slice(0, 4000);
     if (!content) return false;
 
     let config;
     try {
       config = this.store.getAiConfig(message.guildId);
     } catch (error) {
-      this.logger.error("AI_CHAT_CONFIG_READ_FAILED", "Sofra could not read the AI chat configuration.", error, {
-        guildId: message.guildId,
-        channelId: message.channelId,
-        messageId: message.id,
-      });
+      this.logger.error(
+        "AI_CHAT_CONFIG_READ_FAILED",
+        "Sofra could not read the AI chat configuration.",
+        error,
+        {
+          guildId: message.guildId,
+          channelId: message.channelId,
+          messageId: message.id,
+        },
+      );
       return false;
     }
     if (config.channelId !== message.channelId) return false;
 
     const key = conversationKey(message);
     if (this.inFlight.has(key)) return true;
+    const guild = message.guildId;
+    const epoch = this.epoch.get(guild);
+    if (!this.permit(guild + ":" + message.author.id, 5) || !this.permit(guild, 30)) return true;
+    if (/\/webhooks\/|\b(?:password|token|api[_ -]?key)\s*[:=]|mfa\.[\w-]+/i.test(content)) return true;
     this.inFlight.add(key);
+    const active = () =>
+      epoch === this.epoch.get(guild) && this.store.getAiConfig(guild).channelId === message.channelId;
 
     try {
       const history = this.getHistory(key);
       let answer;
       try {
-        answer = await this.ask([...history, { role: "user", content }]);
+        answer = await this.ask([...history, { role: "user", content }], guild);
+      } catch (error) {
+        this.logger.error("AI_CHAT_FAILED", "Sofra could not generate an AI chat response.", error, {
+          guildId: message.guildId,
+          channelId: message.channelId,
+          memberId: message.author.id,
+          messageId: message.id,
+          ...geminiErrorDetails(error),
+        });
+        if (active()) await this.sendFallback(message);
+        return true;
+      }
+
+      try {
+        if (!active()) return true;
+        await this.reply(message, answer, active);
       } catch (error) {
         this.logger.error(
-          "AI_CHAT_FAILED",
-          "Sofra could not generate an AI chat response.",
+          "AI_CHAT_REPLY_FAILED",
+          "Sofra generated an AI chat response but could not send it to Discord.",
           error,
           {
             guildId: message.guildId,
             channelId: message.channelId,
             memberId: message.author.id,
             messageId: message.id,
-            ...geminiErrorDetails(error),
           },
         );
-        await this.sendFallback(message);
         return true;
       }
-
-      try {
-        await this.reply(message, answer);
-      } catch (error) {
-        this.logger.error(
-          "AI_CHAT_REPLY_FAILED",
-          "Sofra generated an AI chat response but could not send it to Discord.",
-          error,
-          { guildId: message.guildId, channelId: message.channelId, memberId: message.author.id, messageId: message.id },
-        );
-        return true;
-      }
-      this.saveHistory(key, [...history, { role: "user", content }, { role: "assistant", content: answer }]);
+      if (active())
+        this.saveHistory(key, [
+          ...history,
+          { role: "user", content },
+          { role: "assistant", content: answer },
+        ]);
       return true;
     } finally {
       this.inFlight.delete(key);
@@ -231,7 +256,10 @@ export class SofraAiService {
 
     try {
       if (!interaction.inGuild() || !interaction.guild) {
-        await interaction.reply({ content: "AI chat can only be configured inside a server.", flags: MessageFlags.Ephemeral });
+        await interaction.reply({
+          content: "AI chat can only be configured inside a server.",
+          flags: MessageFlags.Ephemeral,
+        });
         return true;
       }
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
@@ -254,7 +282,11 @@ export class SofraAiService {
         await interaction.editReply("☁️ AI chat is now disabled in this server.");
       } else {
         const config = this.store.getAiConfig(interaction.guildId);
-        await interaction.editReply(config.channelId ? `✨ AI chat channel: <#${config.channelId}>` : "☁️ AI chat is not configured in this server.");
+        await interaction.editReply(
+          config.channelId
+            ? `✨ AI chat channel: <#${config.channelId}>`
+            : "☁️ AI chat is not configured in this server.",
+        );
       }
     } catch (error) {
       this.logger.error("AI_CHAT_COMMAND_FAILED", "An AI chat configuration command failed.", error, {
@@ -262,7 +294,8 @@ export class SofraAiService {
         userId: interaction.user?.id,
       });
       const content = "Sofra couldn’t save that AI chat setting. Please try again in a moment.";
-      if (interaction.deferred || interaction.replied) await interaction.editReply(content).catch(() => undefined);
+      if (interaction.deferred || interaction.replied)
+        await interaction.editReply(content).catch(() => undefined);
       else await interaction.reply({ content, flags: MessageFlags.Ephemeral }).catch(() => undefined);
     }
     return true;
@@ -288,6 +321,7 @@ export class SofraAiService {
 
   pruneHistories() {
     const now = this.now();
+    for (const [key, times] of this.buckets) if (now - times.at(-1) >= 60_000) this.buckets.delete(key);
     for (const [key, entry] of this.histories) {
       if (now - entry.updatedAt > AI_HISTORY_TTL_MS) this.histories.delete(key);
     }
@@ -296,15 +330,19 @@ export class SofraAiService {
     }
   }
 
-  async ask(history) {
+  async ask(history, guildId) {
+    const prompt = mono(guildId)
+      ? "You are Sofra, an AI assistant in TwinShift Studios using Google Gemini. Be concise, friendly and professional. Avoid emoji and decorative styling. Never impersonate staff, ask for credentials, invent studio information or claim privacy from the provider."
+      : SOFRA_SYSTEM_PROMPT;
     const response = await this.fetch(buildGeminiGenerateContentUrl(this.endpoint, this.model), {
       method: "POST",
+      redirect: "error",
       headers: {
         "x-goog-api-key": this.geminiApiKey,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
-        systemInstruction: { parts: [{ text: SOFRA_SYSTEM_PROMPT }] },
+        systemInstruction: { parts: [{ text: prompt }] },
         contents: history.map((message) => ({
           role: message.role === "assistant" ? "model" : "user",
           parts: [{ text: message.content }],
@@ -315,22 +353,21 @@ export class SofraAiService {
     });
 
     if (!response.ok) {
-      // Read the provider's diagnostic response for the server log. The API key
-      // is sent only in the request header and is never included in this error.
-      const responseBody = redactApiKey((await response.text()).slice(0, 4_000), this.geminiApiKey);
-      throw new GeminiApiError(response.status, responseBody);
+      await response.body?.cancel?.();
+      throw new GeminiApiError(response.status);
     }
     const answer = extractGeminiResponse(await response.json());
     if (!answer) throw new Error("Gemini returned no usable message content.");
     return answer;
   }
 
-  async reply(message, content) {
+  async reply(message, content, active = () => true) {
     const chunks = splitDiscordMessage(content);
     if (!chunks.length) throw new Error("The AI response could not be sent because it was empty.");
 
     await message.channel.sendTyping().catch(() => undefined);
     for (const chunk of chunks) {
+      if (!active()) break;
       await message.reply({ content: chunk, allowedMentions: { parse: [], repliedUser: false } });
     }
   }
@@ -338,7 +375,9 @@ export class SofraAiService {
   async sendFallback(message) {
     try {
       await message.reply({
-        content: "girl my brain just lagged for a second 😭 try that again in a moment?",
+        content: mono(message.guildId)
+          ? "AI chat is temporarily unavailable. Try again shortly."
+          : "girl my brain just lagged for a second 😭 try that again in a moment?",
         allowedMentions: { parse: [], repliedUser: false },
       });
     } catch (error) {

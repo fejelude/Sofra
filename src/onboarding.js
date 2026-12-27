@@ -8,6 +8,8 @@ import {
   SlashCommandBuilder,
 } from "discord.js";
 
+import { authority, mono } from "./studios.js";
+
 const SOFRA_PINK = 0xf4a7c2;
 const CONTROL_PREFIX = "sofra:onboarding:";
 
@@ -74,6 +76,7 @@ export class OnboardingService {
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     }
 
+    if (view === "health") await authority(interaction.guild, interaction.user.id);
     const embed = await this.buildView(interaction, view);
     await interaction.editReply({
       embeds: [embed],
@@ -86,38 +89,15 @@ export class OnboardingService {
   async buildView(interaction, view) {
     const embed = new EmbedBuilder()
       .setColor(SOFRA_PINK)
-      .setFooter({ text: "Sofra • simple on the surface, powerful underneath" });
-
-    if (view === "setup") {
-      return embed
-        .setTitle("Set up Sofra ♡")
-        .setDescription(
-          "Start small. Sofra's advanced server configuration lives in the dashboard so Discord stays clean.",
-        )
-        .addFields(
-          {
-            name: "1 · Check health",
-            value:
-              "Open **Health** below to verify Sofra's permissions, storage, and dashboard sync.",
-          },
-          {
-            name: "2 · Configure modules",
-            value:
-              "Use the dashboard for Welcome, Auto Role, AutoMod, Boosters, Tickets, Levels, AI chat, and staff logs.",
-          },
-          {
-            name: "3 · Use Discord for daily actions",
-            value:
-              "Use `/mod` for moderation, `/purge` for cleanup, `/level` for ranks, and `/info` for server/member information.",
-          },
-        );
-    }
+      .setFooter({ text: "Sofra · Server controls" });
 
     if (view === "health") {
       const me = interaction.guild.members.me ?? await interaction.guild.members.fetchMe();
       const permissions = [
         ["Send Messages", PermissionFlagsBits.SendMessages],
         ["Embed Links", PermissionFlagsBits.EmbedLinks],
+        ["Administrator (remove when possible)", PermissionFlagsBits.Administrator],
+        ["Manage Channels", PermissionFlagsBits.ManageChannels],
         ["Manage Roles", PermissionFlagsBits.ManageRoles],
         ["Manage Messages", PermissionFlagsBits.ManageMessages],
         ["Moderate Members", PermissionFlagsBits.ModerateMembers],
@@ -125,7 +105,7 @@ export class OnboardingService {
       ];
       const storage = this.store?.getHealth?.();
       const dashboardSync = this.sharedConfig?.enabled
-        ? "Configured; check the dashboard for the latest sync state."
+        ? this.sharedConfig.status.get(interaction.guildId) ?? "Waiting for the first check."
         : "Not configured — Discord runtime settings stay local.";
 
       return embed
@@ -155,7 +135,7 @@ export class OnboardingService {
     return embed
       .setTitle("Sofra control center ♡")
       .setDescription(
-        "Sofra now keeps Discord intentionally small. Use the buttons below for setup and health, and the dashboard for deeper configuration.",
+        mono(interaction.guildId) ? "TwinShift Studios · Choose a command below or manage this server in Setup." : "Welcome in! Explore the commands below or open Setup to make Sofra feel at home here. ♡",
       )
       .addFields(
         {
@@ -171,7 +151,7 @@ export class OnboardingService {
         {
           name: "Server configuration",
           value:
-            "Open **Setup** below. Advanced module settings stay out of the slash-command picker.",
+            "Choose **Setup** to configure features, review drafts and restore earlier settings. **Health** checks permissions and storage.",
         },
       );
   }

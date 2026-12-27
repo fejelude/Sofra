@@ -494,10 +494,10 @@ export class LevelService {
 
     const now = Date.now();
     this.pruneProcessedMessages(now);
-    if (this.processedMessages.has(message.id)) {
+    if (this.processedMessages.has(`${message.guild.id}:${message.id}`)) {
       return;
     }
-    this.processedMessages.set(message.id, now);
+    this.processedMessages.set(`${message.guild.id}:${message.id}`, now);
 
     try {
       const config = this.store.getConfig(message.guild.id);
@@ -531,6 +531,7 @@ export class LevelService {
       const newLevel = levelFromXp(award.newXp);
       const roleRewards = this.store.listRoleRewards(message.guild.id);
       const assignedRoles = await grantEligibleRoleRewards({
+        store: this.store,
         member,
         rewards: roleRewards,
         level: newLevel,

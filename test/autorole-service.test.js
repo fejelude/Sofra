@@ -15,14 +15,14 @@ function fixture() {
     warn: (...args) => logs.push(["warn", ...args]),
     error: (...args) => logs.push(["error", ...args]),
   };
-  const role = { id: ROLE_ID, managed: false, guild: null };
+  const role = { id: ROLE_ID, managed: false, guild: null, permissions: new PermissionsBitField() };
   const botMember = {
     id: BOT_ID,
     permissions: new PermissionsBitField(PermissionFlagsBits.ManageRoles),
     roles: { highest: { comparePositionTo: () => 1 } },
   };
   const guild = {
-    id: GUILD_ID,
+    id: GUILD_ID, verificationLevel: 0, channels: { cache: new Map() },
     roles: {
       cache: new Map([[ROLE_ID, role]]),
       fetch: async () => role,
@@ -33,7 +33,7 @@ function fixture() {
   let assignments = 0;
   const member = {
     id: MEMBER_ID,
-    user: { bot: false },
+    user: { bot: false }, pending: false, joinedTimestamp: 1,
     guild,
     roles: {
       cache: new Map(),
@@ -45,6 +45,8 @@ function fixture() {
   const store = {
     getHealth: () => ({ ok: true, message: "ready" }),
     getAutoRoleConfig: () => ({ enabled: true, roleId: ROLE_ID }),
+    getTicketConfig: () => ({ staffRoleIds: [] }),
+    getAutomodConfig: () => ({ roles: [] }),
     clearAutoRole() {},
   };
   const client = { user: { id: BOT_ID, displayAvatarURL: () => "https://example.com/bot.png" } };
@@ -135,4 +137,16 @@ test("runtime permission guard blocks non-admin command attempts", async () => {
 
   await service.handleInteraction(interaction);
   assert.match(response, /Manage Server/);
+});
+
+test("screening and verification must clear before an automatic grant",async()=>{
+  const {service,member,assignments}=fixture();
+  member.pending=true;
+  await service.handleMemberJoin(member);
+  member.guild.verificationLevel=2;
+  member.pending=false;
+  await service.handleMemberJoin(member);
+  assert.equal(assignments(),0);
+  await service.handleMemberJoin(member,{participated:true});
+  assert.equal(assignments(),1);
 });

@@ -43,3 +43,7 @@ test("Discord invites remain separate from normal links", () => {
   assert.deepEqual(detectLinks("watch https://youtube.com/x"), { invite: false, link: true });
   assert.deepEqual(detectLinks("join discord.gg/example"), { invite: true, link: false });
 });
+
+test("adding an allowed term to a different violation does not bypass filters",()=>{
+  assert.equal(detectContent("pear pineapple",[{word:"pear",tier:0},{word:"pineapple",tier:1}]).matched,true);
+});

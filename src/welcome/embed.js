@@ -1,3 +1,5 @@
+import { mono } from "../studios.js";
+import { branded } from "../brand.js";
 import { randomInt } from "node:crypto";
 import { EmbedBuilder } from "discord.js";
 import { WELCOME_MESSAGES } from "./messages.js";
@@ -37,6 +39,11 @@ export function buildWelcomeEmbed({
   thumbnailMode = "member",
   now = new Date(),
 }) {
+  const minimal = mono(member.guild.id);
+  if (minimal) {
+    if (WELCOME_MESSAGES.includes(messageTemplate)) messageTemplate = "Welcome, {user.mention}. We’re glad you joined {server.name}.";
+    if (titleTemplate === "Welcome to {server.name}! 🎀") titleTemplate = "Welcome to {server.name}";
+  }
   const guildIcon = member.guild.iconURL({ extension: "png", size: 256 });
   const botAvatar = clientUser.displayAvatarURL({ extension: "png", size: 128 });
   const memberAvatar = member.displayAvatarURL({ extension: "png", size: 512 });
@@ -50,8 +57,8 @@ export function buildWelcomeEmbed({
       name: "♡ Sofra Welcomes You",
       iconURL: guildIcon ?? botAvatar,
     })
-    .setTitle(title)
-    .setDescription(description)
+    .setTitle(title.slice(0, 256) || "Welcome")
+    .setDescription(description.slice(0, 4000) || memberMention)
     .addFields(
       {
         name: "🌸 Member",
@@ -77,5 +84,5 @@ export function buildWelcomeEmbed({
     embed.setImage(imageUrl);
   }
 
-  return embed;
+  return branded(member.guild.id, embed);
 }

@@ -36,6 +36,20 @@ function statusChannelValue(channelId, inspection) {
   return `<#${channelId}>`;
 }
 
+export function welcomePreview(member, clientUser, config) {
+  const useRandomMessages = config.randomMessages !== false;
+  return buildWelcomeEmbed({
+    member,
+    clientUser,
+    messageTemplate: useRandomMessages ? undefined : (config.messageTemplate || undefined),
+    titleTemplate: config.embedTitle || undefined,
+    descriptionTemplate: useRandomMessages ? null : (config.embedDescription || null),
+    color: config.color || undefined,
+    imageUrl: config.imageUrl || null,
+    thumbnailMode: config.thumbnailMode || "member",
+  });
+}
+
 export class WelcomeService {
   constructor({ client, store, logger }) {
     this.client = client;
@@ -307,18 +321,7 @@ export class WelcomeService {
   }
 
   sendWelcome(member, channel, config = this.store.getGuildConfig(member.guild.id)) {
-    const useRandomMessages = config.randomMessages !== false;
-    const embed = buildWelcomeEmbed({
-      member,
-      clientUser: this.client.user,
-      messageTemplate: useRandomMessages ? undefined : (config.messageTemplate || undefined),
-      titleTemplate: config.embedTitle || undefined,
-      descriptionTemplate: useRandomMessages ? null : (config.embedDescription || null),
-      color: config.color || undefined,
-      imageUrl: config.imageUrl || null,
-      thumbnailMode: config.thumbnailMode || "member",
-    });
-
+    const embed = welcomePreview(member, this.client.user, config);
     return channel.send({
       embeds: [embed],
       allowedMentions: {

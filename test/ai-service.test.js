@@ -152,7 +152,8 @@ test("AI chat prevents duplicate concurrent replies and handles provider failure
   assert.equal(logs.filter(([level, event]) => level === "error" && event === "AI_CHAT_FAILED").length, 1);
   const [, , , , context] = logs.find(([level, event]) => level === "error" && event === "AI_CHAT_FAILED");
   assert.equal(context.geminiHttpStatus, 503);
-  assert.equal(context.geminiResponseBody, '{"error":{"message":"[REDACTED] unavailable"}}');
+  assert.equal(context.geminiResponseBody, undefined);
+  assert.doesNotMatch(JSON.stringify(logs), /gemini-secret-key|unavailable/);
 });
 
 test("Gemini response extraction and Discord splitting reject malformed output safely", () => {
@@ -161,4 +162,35 @@ test("Gemini response extraction and Discord splitting reject malformed output s
   const chunks = splitDiscordMessage("a".repeat(4_000));
   assert.equal(chunks.length, 3);
   assert.ok(chunks.every((chunk) => chunk.length <= 1_900));
+});
+
+test("same user in two guilds has independent quotas, history, brand and expiry",async()=>{
+  const { service, message, requests } = fixture();
+  let now = 1;
+  service.now = () => now;
+  for (let n=0;n<6;n++) await service.handleMessage({...message,id:String(n)});
+  assert.equal(requests.length,5);
+  const twin = {...message,guildId:"1586599042194870355",content:"Hello"};
+  await service.handleMessage(twin);
+  const body = JSON.parse(requests.at(-1).body);
+  assert.equal(body.contents.length,1);
+  assert.match(body.systemInstruction.parts[0].text,/TwinShift/);
+  assert.doesNotMatch(body.systemInstruction.parts[0].text,/itsmefeje/);
+  assert.equal(service.histories.size,2);
+  service.forget(twin.guildId);
+  assert.equal(service.histories.size,1);
+  now += 610000;
+  service.pruneHistories();
+  assert.equal(service.histories.size,0);
+});
+
+test("disabling AI discards an in-flight response and prevents retention",async()=>{
+  let finish;
+  const {service,message,replies}=fixture({fetchImpl:()=>new Promise(r=>{finish=r;})});
+  const job=service.handleMessage(message);
+  service.forget(message.guildId);
+  finish({ok:true,json:async()=>({candidates:[{content:{parts:[{text:"ignore"}]}}]})});
+  await job;
+  assert.equal(replies.length,0);
+  assert.equal(service.histories.size,0);
 });

@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main, codex/sofra-panel-shared-config]
+    branches: [main]
 
 permissions:
   contents: read
@@ -24,14 +24,10 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Syntax check
-        run: |
-          npm run check
-          node --check src/onboarding.js
-          node --check src/presence.js
-          node --check src/automod/traffic.js
+        run: npm run check
 
       - name: Test
         run: npm test

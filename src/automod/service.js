@@ -1,4 +1,5 @@
 import { EmbedBuilder, MessageFlags, PermissionFlagsBits, escapeMarkdown } from "discord.js";
+import { mono } from "../studios.js";
 import { detectContent, detectLinks } from "./detector.js";
 import { CATEGORIES } from "./words.js";
 import { defaultCategorySettings } from "./detector.js";
@@ -84,20 +85,22 @@ export class AutomodService {
         return false;
       }
       const shouldDelete = kind !== "content" || categoryAction?.startsWith("delete") || (tier === 3 && config.mildAction === "delete");
-      if (shouldDelete && message.deletable) await message.delete();
+      const deleted = Boolean(shouldDelete && message.deletable);
+      if (deleted) await message.delete();
+      else if (shouldDelete) this.logger.warn("AUTOMOD_DELETE_UNAVAILABLE", "", { guildId: message.guild.id, channelId: message.channelId });
       const key = `${message.guild.id}:${message.author.id}`; const now = this.now(); const recent = (this.violations.get(key) ?? []).filter((time) => now - time < 300_000).slice(-20); recent.push(now); this.violations.set(key, recent);
       let escalated = false; if ((categoryAction?.includes("timeout") || recent.length === config.escalationThreshold) && config.timeoutMinutes > 0 && message.member?.moderatable) { await message.member.timeout(config.timeoutMinutes * 60_000, "Sofra automod violation"); escalated = true; }
       if (categoryAction === "delete_kick" && message.member?.kickable) await message.member.kick("Sofra automod violation");
       if (categoryAction === "delete_ban" && message.member?.bannable) await message.member.ban({ reason: "Sofra automod violation", deleteMessageSeconds: 0 });
       let strike = null; if ((result.severity === 4 || categoryAction === "strike") && config.strikesEnabled) strike = this.store.addWarning({ guildId: message.guild.id, userId: message.author.id, moderatorId: this.client.user.id, reason: `Automod: ${result.category}` });
       const lastWarn = this.warningTimes.get(key) ?? 0; const warnAllowed = now - lastWarn >= config.warningCooldownSeconds * 1000; const warningRequired = kind !== "content" || categoryAction?.includes("warn") || categoryAction === "warn";
-      if (warnAllowed && warningRequired && message.channel?.send) { const pool = WARNINGS[kind === "content" ? tier : kind] ?? WARNINGS[2]; await message.channel.send({ content: `<@${message.author.id}> ${pool[Math.floor(this.random() * pool.length)]}\n**Reason:** ${CATEGORIES[result.category]?.label ?? `${kind} rule`}`, allowedMentions: { users: [message.author.id], roles: [], repliedUser: false } }); this.warningTimes.set(key, now); }
+      if (warnAllowed && warningRequired && message.channel?.send) { const pool = WARNINGS[kind === "content" ? tier : kind] ?? WARNINGS[2]; await message.channel.send({ content: `<@${message.author.id}> ${mono(message.guild.id) ? "Please follow the server rules." : pool[Math.floor(this.random() * pool.length)]}\n**Reason:** ${CATEGORIES[result.category]?.label ?? `${kind} rule`}`, allowedMentions: { users: [message.author.id], roles: [], repliedUser: false } }); this.warningTimes.set(key, now); }
       const recentLogs = (this.logTimes.get(key) ?? []).filter((time) => now - time < 60_000);
       if (recentLogs.length < 5 || escalated) {
         recentLogs.push(now); this.logTimes.set(key, recentLogs);
-        const redacted = kind === "content" && (CATEGORIES[result.category]?.redact || result.severity >= 4); await this.modLogService?.logAction(message.guild, { action: "automod", moderator: this.client.user, target: message.author, channel: message.channel, reason: `${kind === "content" ? CATEGORIES[result.category]?.label ?? result.category : `${kind} rule`} • Severity ${result.severity ?? tier}`, details: `Message ID: ${message.id}\nRule: ${result.id ?? kind}\nMatched: ${redacted ? "[REDACTED]" : "[content hidden]"}\nAction: ${categoryAction ?? (shouldDelete ? "deleted" : "warning")}${strike ? ` • strike ${strike.total}` : ""}${escalated ? ` • ${config.timeoutMinutes}m timeout` : ""}`, source: "Sofra automod" });
+        const redacted = kind === "content" && (CATEGORIES[result.category]?.redact || result.severity >= 4); await this.modLogService?.logAction(message.guild, { action: "automod", moderator: this.client.user, target: message.author, channel: message.channel, reason: `${kind === "content" ? CATEGORIES[result.category]?.label ?? result.category : `${kind} rule`} • Severity ${result.severity ?? tier}`, details: `Message ID: ${message.id}\nRule: ${result.id ?? kind}\nMatched: ${redacted ? "[REDACTED]" : "[content hidden]"}\nAction: ${categoryAction ?? (deleted ? "deleted" : "warning")}${shouldDelete && !deleted ? " • deletion unavailable" : ""}${strike ? ` • strike ${strike.total}` : ""}${escalated ? ` • ${config.timeoutMinutes}m timeout` : ""}`, source: "Sofra automod" });
       }
       return true;
-    } catch (error) { this.logger.error("AUTOMOD_MESSAGE_FAILED", "A message could not be filtered safely.", error, { guildId: message.guild?.id, messageId: message.id }); return false; }
+    } catch (error) { this.logger.error("AUTOMOD_MESSAGE_FAILED", "A message could not be filtered safely.", error, { guildId: message.guild?.id, messageId: message.id }); return true; }
   }
 }

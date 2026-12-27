@@ -30,6 +30,9 @@ function fixture() {
     id: CHANNEL_ID,
     guildId: GUILD_ID,
     type: ChannelType.GuildText,
+    permissionOverwrites: { cache: new Map([[GUILD_ID, {
+      id: GUILD_ID, deny: new PermissionsBitField(PermissionFlagsBits.ViewChannel), allow: new PermissionsBitField(),
+    }]]) },
     send: async (payload) => sent.push(payload),
     permissionsFor: () =>
       new PermissionsBitField(
@@ -116,6 +119,7 @@ test("setup creates a private Moderation category and enables staff logs", async
           parentId: options.parent,
           name: options.name,
           permissionOverwrites: {
+            cache: current.channel.permissionOverwrites.cache,
             edit: async (target, permissions) =>
               overwrites.push({ target: target.id ?? target, permissions }),
           },
