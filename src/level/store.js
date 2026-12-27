@@ -7,7 +7,7 @@ import {
   MAX_TOTAL_XP,
 } from "./math.js";
 
-const SCHEMA_VERSION = 9;
+export const SCHEMA_VERSION = 10;
 const SNOWFLAKE_PATTERN = /^\d{17,20}$/;
 const MAX_WARNING_HISTORY_PER_MEMBER = 25;
 
@@ -97,7 +97,7 @@ function mapTicket(row) {
 }
 
 function validateSnowflake(value, label) {
-  if (!SNOWFLAKE_PATTERN.test(value)) {
+  if (typeof value !== "string" || !SNOWFLAKE_PATTERN.test(value)) {
     throw new Error(`${label} must be a valid Discord ID.`);
   }
 }
@@ -114,6 +114,7 @@ export class LevelStore {
     this.logger = logger;
     this.database = null;
     this.statements = null;
+    this.automodCache = new Map();
     this.health = Object.freeze({
       ok: false,
       message: "Level storage has not been initialized.",
@@ -128,13 +129,13 @@ export class LevelStore {
         await mkdir(dirname(this.filePath), { recursive: true });
       }
 
-      const { DatabaseSync } = await import("node:sqlite");
+      const { DatabaseSync, backup } = await import("node:sqlite");
       const database = new DatabaseSync(this.filePath, { timeout: 3_000 });
       openedDatabase = database;
 
       database.exec("PRAGMA foreign_keys = ON");
       database.exec("PRAGMA journal_mode = WAL");
-      database.exec("PRAGMA synchronous = NORMAL");
+      database.exec("PRAGMA synchronous = FULL");
       database.exec("PRAGMA busy_timeout = 3000");
       database.exec("PRAGMA wal_autocheckpoint = 100");
       database.exec("PRAGMA journal_size_limit = 1048576");
@@ -147,6 +148,26 @@ export class LevelStore {
         );
       }
 
+      const existing = database.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all();
+      if (version < SCHEMA_VERSION && existing.length) {
+        // A consistent pre-image includes committed WAL pages. Never guess ownership.
+        if (this.filePath !== ":memory:") await backup(database, this.filePath + ".before-v10-" + Date.now() + ".sqlite");
+        for (const { name } of existing) {
+          if (name === "storage_identity") continue; // Singleton application binding, no guild records.
+          if (!/^[a-z_]+$/.test(name) ||
+              database.prepare("SELECT 1 FROM " + name + " WHERE typeof(guild_id)!='text' OR length(guild_id) NOT BETWEEN 17 AND 20 OR guild_id GLOB '*[^0-9]*' OR guild_id LIKE '0%' LIMIT 1").get()) {
+            throw new Error("Ambiguous legacy storage. Review the backup before migrating.");
+          }
+        }
+      }
+      database.exec("BEGIN IMMEDIATE");
+      const rebuild = ["tickets", "moderation_warnings"].filter(name =>
+        version < SCHEMA_VERSION && existing.some(row => row.name === name));
+      for (const name of rebuild) {
+        database.exec("ALTER TABLE " + name + " RENAME TO legacy_" + name);
+      }
+      if (rebuild.includes("tickets")) database.exec("DROP INDEX IF EXISTS tickets_active_member_type_idx; DROP INDEX IF EXISTS tickets_channel_idx");
+      if (rebuild.includes("moderation_warnings")) database.exec("DROP INDEX IF EXISTS moderation_warnings_member_idx");
       database.exec(`
         CREATE TABLE IF NOT EXISTS level_guild_config (
           guild_id TEXT PRIMARY KEY,
@@ -205,12 +226,13 @@ export class LevelStore {
         );
 
         CREATE TABLE IF NOT EXISTS moderation_warnings (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          id INTEGER NOT NULL,
           guild_id TEXT NOT NULL,
           user_id TEXT NOT NULL,
           moderator_id TEXT NOT NULL,
           reason TEXT NOT NULL,
-          created_at INTEGER NOT NULL
+          created_at INTEGER NOT NULL,
+          PRIMARY KEY (guild_id, id)
         );
 
         CREATE INDEX IF NOT EXISTS moderation_warnings_member_idx
@@ -268,9 +290,9 @@ export class LevelStore {
         );
 
         CREATE TABLE IF NOT EXISTS tickets (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          id INTEGER NOT NULL,
           guild_id TEXT NOT NULL,
-          channel_id TEXT UNIQUE,
+          channel_id TEXT,
           control_message_id TEXT,
           creator_id TEXT NOT NULL,
           type TEXT NOT NULL CHECK (type IN ('bug', 'report', 'other')),
@@ -278,7 +300,9 @@ export class LevelStore {
           claimed_by TEXT,
           created_at INTEGER NOT NULL,
           closed_at INTEGER,
-          closed_by TEXT
+          closed_by TEXT,
+          PRIMARY KEY (guild_id, id),
+          UNIQUE (guild_id, channel_id)
         );
 
         CREATE UNIQUE INDEX IF NOT EXISTS tickets_active_member_type_idx
@@ -335,13 +359,51 @@ export class LevelStore {
         );
       `);
 
+      for (const name of rebuild) {
+        const columns = database.prepare("PRAGMA table_info(" + name + ")").all().map(row => row.name).join(",");
+        const previous = database.prepare("PRAGMA table_info(legacy_" + name + ")").all();
+        if (previous.length !== columns.split(",").length || previous.some(col => !columns.split(",").includes(col.name))) {
+          throw new Error("Unexpected legacy columns.");
+        }
+        database.exec("INSERT INTO " + name + " (" + columns + ") SELECT " + columns + " FROM legacy_" + name);
+        database.exec("DROP TABLE legacy_" + name);
+      }
+      database.exec(`
+        CREATE TABLE IF NOT EXISTS storage_identity (
+          singleton INTEGER PRIMARY KEY CHECK(singleton=1), application_id TEXT NOT NULL,
+          instance_id TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS studio_config (
+          guild_id TEXT NOT NULL, section TEXT NOT NULL, revision INTEGER NOT NULL,
+          document TEXT NOT NULL, PRIMARY KEY (guild_id, section)
+        );
+        CREATE TABLE IF NOT EXISTS config_history (
+          guild_id TEXT NOT NULL, section TEXT NOT NULL, revision INTEGER NOT NULL,
+          actor_id TEXT NOT NULL, changed_at INTEGER NOT NULL, previous TEXT NOT NULL,
+          PRIMARY KEY (guild_id, section, revision)
+        );
+        CREATE TABLE IF NOT EXISTS pending_roles (
+          guild_id TEXT NOT NULL, user_id TEXT NOT NULL, joined_at INTEGER NOT NULL,
+          role_id TEXT NOT NULL, PRIMARY KEY (guild_id,user_id)
+        );
+        CREATE TABLE IF NOT EXISTS receipts (
+          guild_id TEXT NOT NULL, event TEXT NOT NULL, recorded INTEGER NOT NULL,
+          PRIMARY KEY (guild_id, event)
+        );
+        CREATE INDEX IF NOT EXISTS receipts_recorded ON receipts(recorded);
+        CREATE TABLE IF NOT EXISTS dashboard_base (
+          guild_id TEXT NOT NULL, section TEXT NOT NULL, document TEXT NOT NULL,
+          PRIMARY KEY (guild_id, section)
+        );
+      `);
       if (version < SCHEMA_VERSION) {
         database.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       }
 
       this.database = database;
-      openedDatabase = null;
       this.prepareStatements();
+      database.exec("COMMIT");
+      openedDatabase = null;
       this.health = Object.freeze({
         ok: true,
         message: "Level database is ready.",
@@ -513,12 +575,12 @@ export class LevelStore {
       `),
       insertWarning: this.database.prepare(`
         INSERT INTO moderation_warnings (
-          guild_id,
+          id, guild_id,
           user_id,
           moderator_id,
           reason,
           created_at
-        ) VALUES (?, ?, ?, ?, ?)
+        ) SELECT COALESCE(MAX(id),0)+1, ?, ?, ?, ?, ? FROM moderation_warnings WHERE guild_id=?
       `),
       pruneWarningHistory: this.database.prepare(`
         DELETE FROM moderation_warnings
@@ -651,8 +713,8 @@ export class LevelStore {
         VALUES (?, ?)
       `),
       createTicket: this.database.prepare(`
-        INSERT INTO tickets (guild_id, creator_id, type, status, created_at)
-        VALUES (?, ?, ?, 'pending', ?)
+        INSERT INTO tickets (id, guild_id, creator_id, type, status, created_at)
+        SELECT COALESCE(MAX(id),0)+1, ?, ?, ?, 'pending', ? FROM tickets WHERE guild_id=?
         RETURNING *
       `),
       activateTicket: this.database.prepare(`
@@ -679,7 +741,7 @@ export class LevelStore {
       claimTicket: this.database.prepare(`
         UPDATE tickets
         SET claimed_by = ?
-        WHERE id = ? AND guild_id = ? AND status IN ('open', 'closed')
+        WHERE id = ? AND guild_id = ? AND claimed_by IS NULL AND status IN ('open', 'closed')
         RETURNING *
       `),
       closeTicket: this.database.prepare(`
@@ -919,6 +981,8 @@ export class LevelStore {
   getAutomodConfig(guildId) {
     validateSnowflake(guildId, "Guild ID");
     this.assertReady();
+    const cached = this.automodCache.get(guildId);
+    if (cached) return cached;
     const row = this.database.prepare("SELECT * FROM automod_config WHERE guild_id = ?").get(guildId);
     const safety = this.database.prepare("SELECT * FROM automod_safety WHERE guild_id = ?").get(guildId);
     const roles = this.database.prepare("SELECT role_id, kind FROM automod_roles WHERE guild_id = ?").all(guildId);
@@ -926,7 +990,7 @@ export class LevelStore {
     const legacyWords = this.database.prepare("SELECT word, tier FROM automod_words WHERE guild_id = ?").all(guildId);
     const rules = this.database.prepare("SELECT term, category, severity, action_override, normalized FROM automod_rules WHERE guild_id = ?").all(guildId);
     const categoryRows = this.database.prepare("SELECT category, enabled, action FROM automod_category_settings WHERE guild_id = ?").all(guildId);
-    return Object.freeze({
+    const value = Object.freeze({
       guildId, enabled: row?.enabled === 1, mildAction: row?.mild_action ?? "allow",
       dryRun: safety?.dry_run === 1, spamEnabled: safety?.spam_enabled === 1,
       messageLimit: safety?.message_limit ?? 7, mentionLimit: safety?.mention_limit ?? 6,
@@ -939,6 +1003,8 @@ export class LevelStore {
       categories: Object.freeze(Object.fromEntries(categoryRows.map((item) => [item.category, Object.freeze({ enabled: item.enabled === 1, action: item.action })]))),
       words: Object.freeze([...legacyWords.map((item) => Object.freeze({ word: item.word, tier: item.tier })), ...rules.map((item) => Object.freeze({ word: item.term, term: item.term, category: item.category, severity: item.severity, actionOverride: item.action_override, normalized: item.normalized === 1 }))]),
     });
+    this.automodCache.set(guildId,value);
+    return value;
   }
 
   setAutomodConfig(guildId, changes) {
@@ -962,21 +1028,21 @@ export class LevelStore {
       timeout_minutes=excluded.timeout_minutes, strikes_enabled=excluded.strikes_enabled, updated_at=excluded.updated_at`).run(
       guildId, next.enabled ? 1 : 0, next.mildAction, next.linksEnabled ? 1 : 0, next.invitesEnabled ? 1 : 0,
       next.warningCooldownSeconds, next.escalationThreshold, next.timeoutMinutes, next.strikesEnabled ? 1 : 0, Date.now());
-    return this.getAutomodConfig(guildId);
+    this.automodCache.delete(guildId); return this.getAutomodConfig(guildId);
   }
 
   setAutomodRole(guildId, roleId, kind, present = true) {
     validateSnowflake(guildId, "Guild ID"); validateSnowflake(roleId, "Role ID"); this.assertReady();
     if (!["bypass", "manager", "link", "invite"].includes(kind)) throw new Error("Invalid role kind.");
     const sql = present ? "INSERT OR IGNORE INTO automod_roles VALUES (?, ?, ?)" : "DELETE FROM automod_roles WHERE guild_id=? AND role_id=? AND kind=?";
-    this.database.prepare(sql).run(guildId, roleId, kind); return this.getAutomodConfig(guildId);
+    this.database.prepare(sql).run(guildId, roleId, kind); this.automodCache.delete(guildId); return this.getAutomodConfig(guildId);
   }
 
   setAutomodChannel(guildId, channelId, mode = null) {
     validateSnowflake(guildId, "Guild ID"); validateSnowflake(channelId, "Channel ID"); this.assertReady();
     if (mode === null) this.database.prepare("DELETE FROM automod_channels WHERE guild_id=? AND channel_id=?").run(guildId, channelId);
     else { if (!["exempt", "relaxed"].includes(mode)) throw new Error("Invalid channel mode."); this.database.prepare("INSERT OR REPLACE INTO automod_channels VALUES (?, ?, ?)").run(guildId, channelId, mode); }
-    return this.getAutomodConfig(guildId);
+    this.automodCache.delete(guildId); return this.getAutomodConfig(guildId);
   }
 
   setAutomodWord(guildId, word, tier = null) {
@@ -985,7 +1051,7 @@ export class LevelStore {
     if (value.length < 2 || value.length > 50) throw new Error("Words must contain 2–50 characters.");
     if (tier === null) this.database.prepare("DELETE FROM automod_words WHERE guild_id=? AND word=?").run(guildId, value);
     else { validateInteger(tier, 0, 3, "Word tier"); this.database.prepare("INSERT OR REPLACE INTO automod_words VALUES (?, ?, ?)").run(guildId, value, tier); }
-    return this.getAutomodConfig(guildId);
+    this.automodCache.delete(guildId); return this.getAutomodConfig(guildId);
   }
 
   setAutomodCategory(guildId, category, { enabled, action }) {
@@ -993,16 +1059,16 @@ export class LevelStore {
     if (!/^[a-z_]{2,30}$/.test(category)) throw new Error("Invalid category.");
     if (typeof enabled !== "boolean" || !/^[a-z_]{3,30}$/.test(action)) throw new Error("Invalid category setting.");
     this.database.prepare("INSERT OR REPLACE INTO automod_category_settings VALUES (?, ?, ?, ?)").run(guildId, category, enabled ? 1 : 0, action);
-    return this.getAutomodConfig(guildId);
+    this.automodCache.delete(guildId); return this.getAutomodConfig(guildId);
   }
 
   applyAutomodCategories(guildId, settings) {
     validateSnowflake(guildId, "Guild ID"); this.assertReady();
     const statement = this.database.prepare("INSERT OR REPLACE INTO automod_category_settings VALUES (?, ?, ?, ?)");
-    this.database.exec("BEGIN");
-    try { for (const [category, value] of Object.entries(settings)) statement.run(guildId, category, value.enabled ? 1 : 0, value.action); this.database.exec("COMMIT"); }
-    catch (error) { this.database.exec("ROLLBACK"); throw error; }
-    return this.getAutomodConfig(guildId);
+    this.database.exec("SAVEPOINT categories");
+    try { for (const [category, value] of Object.entries(settings)) statement.run(guildId, category, value.enabled ? 1 : 0, value.action); this.database.exec("RELEASE categories"); }
+    catch (error) { this.database.exec("ROLLBACK TO categories; RELEASE categories"); throw error; }
+    this.automodCache.delete(guildId); return this.getAutomodConfig(guildId);
   }
 
   setAutomodRule(guildId, term, rule = null) {
@@ -1010,7 +1076,7 @@ export class LevelStore {
     if (value.length < 2 || value.length > 100) throw new Error("Rules must contain 2–100 characters.");
     if (!rule) this.database.prepare("DELETE FROM automod_rules WHERE guild_id=? AND term=?").run(guildId, value);
     else { validateInteger(rule.severity, 0, 4, "Rule severity"); this.database.prepare("INSERT OR REPLACE INTO automod_rules VALUES (?, ?, ?, ?, ?, ?)").run(guildId, value, rule.category ?? "custom", rule.severity, rule.actionOverride ?? null, rule.normalized === false ? 0 : 1); }
-    return this.getAutomodConfig(guildId);
+    this.automodCache.delete(guildId); return this.getAutomodConfig(guildId);
   }
 
   getAutoRoleConfig(guildId) {
@@ -1061,6 +1127,7 @@ export class LevelStore {
   clearAutoRole(guildId) {
     validateSnowflake(guildId, "Guild ID");
     this.assertReady();
+    this.database.prepare("DELETE FROM pending_roles WHERE guild_id=?").run(guildId);
     this.statements.clearAutoRole.run(guildId, Date.now());
     return this.getAutoRoleConfig(guildId);
   }
@@ -1084,6 +1151,7 @@ export class LevelStore {
         moderatorId,
         normalizedReason,
         createdAt,
+        guildId,
       );
       const total = this.statements.incrementWarningTotal.get(
         guildId,
@@ -1292,7 +1360,7 @@ export class LevelStore {
     for (const roleId of uniqueRoleIds) validateSnowflake(roleId, "Staff role ID");
     this.assertReady();
 
-    this.database.exec("BEGIN IMMEDIATE");
+    this.database.exec("SAVEPOINT panel");
     try {
       this.statements.setTicketConfig.run(
         guildId,
@@ -1305,10 +1373,10 @@ export class LevelStore {
       for (const roleId of uniqueRoleIds) {
         this.statements.addTicketStaffRole.run(guildId, roleId);
       }
-      this.database.exec("COMMIT");
+      this.database.exec("RELEASE panel");
       return this.getTicketConfig(guildId);
     } catch (error) {
-      if (this.database.isTransaction) this.database.exec("ROLLBACK");
+      if (this.database.isTransaction) this.database.exec("ROLLBACK TO panel; RELEASE panel");
       throw error;
     }
   }
@@ -1324,10 +1392,10 @@ export class LevelStore {
     const active = this.statements.getActiveTicket.get(guildId, creatorId, type);
     if (active) return Object.freeze({ created: false, ticket: mapTicket(active) });
     try {
-      const row = this.statements.createTicket.get(guildId, creatorId, type, createdAt);
+      const row = this.statements.createTicket.get(guildId, creatorId, type, createdAt, guildId);
       return Object.freeze({ created: true, ticket: mapTicket(row) });
     } catch (error) {
-      if (error?.code === "ERR_SQLITE_CONSTRAINT_UNIQUE") {
+      if (error?.errcode === 2067 || error?.code === "ERR_SQLITE_CONSTRAINT_UNIQUE") {
         return Object.freeze({
           created: false,
           ticket: mapTicket(
@@ -1398,6 +1466,7 @@ export class LevelStore {
   }
 
   close() {
+    this.automodCache.clear();
     if (!this.database) {
       return;
     }

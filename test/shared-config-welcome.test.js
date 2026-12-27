@@ -2,31 +2,27 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { SharedConfigSync } from "../src/shared-config.js";
 
-const GUILD_ID = "123456789012345678";
+import { LevelStore } from "../src/level/store.js";
+import { Settings } from "../src/settings.js";
+import { copyConfig } from "../src/welcome/store.js";
 
-test("shared config applies dashboard randomized welcome mode to the bot store", async () => {
-  const calls = [];
-  const welcomeStore = {
-    setChannel: async (...args) => calls.push(["channel", ...args]),
-    setCustomization: async (...args) => calls.push(["customization", ...args]),
-    setEnabled: async (...args) => calls.push(["enabled", ...args]),
-  };
-  const sync = new SharedConfigSync({
-    url: "https://example.com",
-    token: "test",
-    levelStore: {},
-    welcomeStore,
-    logger: { warn: () => undefined, info: () => undefined },
-  });
-
-  await sync.applyWelcome(GUILD_ID, {
+test("reviewed welcome changes preserve template and randomized mode without rewriting legacy JSON", async (t) => {
+  const id = "1540617362477162506";
+  const levelStore = new LevelStore({ filePath: ":memory:", logger: console });
+  await levelStore.init();
+  t.after(() => levelStore.close());
+  const shared = new SharedConfigSync({ levelStore });
+  const legacy = { getGuildConfig: () => copyConfig({ enabled: false }) };
+  const settings = new Settings({ legacy, shared });
+  const before = settings.read(id, "welcome");
+  const next = {
+    ...before.value,
     enabled: true,
     channelId: "223456789012345678",
     randomMessages: false,
     messageTemplate: "Hello {user.mention} ♡",
-  });
-
-  const customization = calls.find(([kind]) => kind === "customization");
-  assert.equal(customization[2].randomMessages, false);
-  assert.equal(customization[2].messageTemplate, "Hello {user.mention} ♡");
+  };
+  settings.save(id, "welcome", before, next, id);
+  assert.deepEqual(shared.snapshotSection(id, "welcome"), next);
+  assert.equal(legacy.getGuildConfig().enabled, false);
 });

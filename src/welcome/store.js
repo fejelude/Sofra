@@ -27,7 +27,7 @@ function optionalString(value, maximumLength) {
   return normalized ? normalized.slice(0, maximumLength) : null;
 }
 
-function copyConfig(config) {
+export function copyConfig(config) {
   const color = typeof config?.color === "string" && HEX_COLOR_PATTERN.test(config.color)
     ? config.color.toLowerCase()
     : null;
@@ -58,7 +58,7 @@ function readDocument(raw) {
       !SNOWFLAKE_PATTERN.test(guildId) ||
       !plainObject(config) ||
       typeof config.enabled !== "boolean" ||
-      (config.channelId !== null && config.channelId !== undefined && !SNOWFLAKE_PATTERN.test(config.channelId))
+      (config.channelId != null && (typeof config.channelId !== "string" || !SNOWFLAKE_PATTERN.test(config.channelId)))
     ) {
       issues.push(guildId);
       continue;
@@ -81,7 +81,7 @@ function createDocument(guilds) {
   };
 }
 
-function validateCustomization(customization) {
+export function validateCustomization(customization) {
   if (!plainObject(customization)) {
     throw new Error("Welcome customization must be an object.");
   }

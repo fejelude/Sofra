@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { SetupError, studio } from "./studios.js";
 
-const SECTION_NAMES = Object.freeze([
+export const SECTION_NAMES = Object.freeze([
   "welcome",
   "levels",
   "automod",
@@ -9,38 +11,6 @@ const SECTION_NAMES = Object.freeze([
   "modlog",
   "tickets",
 ]);
-
-const LEVEL_MUTATIONS = Object.freeze({
-  setEnabled: "levels",
-  setNotificationChannel: "levels",
-  setSettings: "levels",
-  setRoleReward: "levels",
-  removeRoleReward: "levels",
-  setAutomodConfig: "automod",
-  setAutomodRole: "automod",
-  setAutomodChannel: "automod",
-  setAutomodWord: "automod",
-  setAutomodCategory: "automod",
-  applyAutomodCategories: "automod",
-  setAutomodRule: "automod",
-  setAutoRole: "autorole",
-  setAutoRoleEnabled: "autorole",
-  clearAutoRole: "autorole",
-  setBoosterConfig: "booster",
-  setBoosterEnabled: "booster",
-  clearBoosterRole: "booster",
-  clearBoosterChannel: "booster",
-  setModLogChannel: "modlog",
-  setModLogEnabled: "modlog",
-  clearModLogChannel: "modlog",
-  setTicketConfig: "tickets",
-});
-
-const WELCOME_MUTATIONS = Object.freeze({
-  setChannel: "welcome",
-  setEnabled: "welcome",
-  setCustomization: "welcome",
-});
 
 function parseHgetall(result) {
   if (!result) return {};
@@ -52,22 +22,6 @@ function parseHgetall(result) {
   return object;
 }
 
-function freezeCopy(value) {
-  if (Array.isArray(value)) {
-    return Object.freeze(value.map((item) => freezeCopy(item)));
-  }
-  if (value && typeof value === "object") {
-    return Object.freeze(
-      Object.fromEntries(Object.entries(value).map(([key, item]) => [key, freezeCopy(item)])),
-    );
-  }
-  return value;
-}
-
-function sectionKey(guildId, section) {
-  return `${guildId}:${section}`;
-}
-
 function safeInteger(value, fallback) {
   const number = Number(value);
   return Number.isInteger(number) ? number : fallback;
@@ -75,255 +29,121 @@ function safeInteger(value, fallback) {
 
 export class SharedConfigSync {
   constructor({ url, token, pollMs = 4_000, levelStore, welcomeStore, logger }) {
-    this.url = String(url ?? "").trim().replace(/\/$/, "");
+    this.url = String(url ?? "")
+      .trim()
+      .replace(/\/$/, "");
     this.token = String(token ?? "").trim();
     this.pollMs = Math.min(60_000, Math.max(2_000, safeInteger(pollMs, 4_000)));
     this.levelStore = levelStore;
     this.welcomeStore = welcomeStore;
     this.logger = logger;
     this.enabled = Boolean(this.url && this.token);
-    this.client = null;
     this.timer = null;
-    this.syncing = new Set();
-    this.dirty = new Set();
-    this.remoteCache = new Map();
-    this.stopped = false;
     this.queues = new Map();
-    this.versions = new Map();
+    this.status = new Map();
     this.polling = false;
-  }
-
-  wrapLevelStore() {
-    return this.createStoreProxy(this.levelStore, LEVEL_MUTATIONS, {
-      getTicketConfig: (guildId) => this.getMergedTicketConfig(guildId),
-    });
-  }
-
-  wrapWelcomeStore() {
-    return this.createStoreProxy(this.welcomeStore, WELCOME_MUTATIONS);
-  }
-
-  createStoreProxy(target, mutationMap, overrides = {}) {
-    return new Proxy(target, {
-      get: (_proxyTarget, property) => {
-        if (Object.prototype.hasOwnProperty.call(overrides, property)) {
-          return overrides[property];
-        }
-
-        const value = target[property];
-        if (typeof value !== "function") {
-          return value;
-        }
-
-        const section = mutationMap[property];
-        if (!section) {
-          return value.bind(target);
-        }
-
-        return (...args) => {
-          const result = value.apply(target, args);
-          const guildId = this.guildIdFromMutation(property, args);
-          if (guildId) {
-            Promise.resolve(result)
-              .then(() => this.markDirty(guildId, section))
-              .catch(() => undefined);
-          }
-          return result;
-        };
-      },
-    });
-  }
-
-  guildIdFromMutation(method, args) {
-    if (method === "setTicketConfig") {
-      return args[0]?.guildId ?? null;
-    }
-    return typeof args[0] === "string" ? args[0] : null;
-  }
-
-  getMergedTicketConfig(guildId) {
-    const local = this.levelStore.getTicketConfig(guildId);
-    const remote = this.remoteCache.get(sectionKey(guildId, "tickets"));
-    if (!remote) {
-      return local;
-    }
-    return freezeCopy({
-      ...remote,
-      ...local,
-      enabled: remote.enabled !== false,
-      types: {
-        bug: remote.types?.bug !== false,
-        report: remote.types?.report !== false,
-        other: remote.types?.other !== false,
-      },
-    });
-  }
-
-  async start(client) {
-    this.client = client;
-    this.stopped = false;
-
-    if (!this.enabled) {
-      this.logger.warn(
-        "SHARED_CONFIG_DISABLED",
-        "Sofra Panel shared configuration is disabled because the Upstash REST variables are not configured. Local Discord configuration will continue to work.",
-      );
-      return;
-    }
-
-    this.logger.info("SHARED_CONFIG_STARTING", "Connecting Sofra to the shared dashboard configuration store.", {
-      pollMs: this.pollMs,
-    });
-
-    await this.syncAllGuilds();
-
-    if (this.stopped) return;
-    this.timer = setInterval(() => {
-      void this.syncAllGuilds();
-    }, this.pollMs);
-    this.timer.unref?.();
-
-    this.logger.info("SHARED_CONFIG_READY", "Sofra Panel shared configuration synchronization is active.", {
-      guildCount: client.guilds.cache.size,
-      pollMs: this.pollMs,
-    });
-  }
-
-  stop() {
-    this.stopped = true;
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = null;
-    }
-  }
-
-  async syncAllGuilds() {
-    if (!this.enabled || !this.client || this.stopped || this.polling) return;
-    this.polling = true;
-    const guilds = [...this.client.guilds.cache.keys()];
-    try {
-      // Bound outbound concurrency instead of launching one request per guild.
-      await Promise.all(Array.from({ length: Math.min(4, guilds.length) }, async () => {
-        while (guilds.length && !this.stopped) await this.syncGuild(guilds.shift());
-      }));
-    } finally { this.polling = false; }
-  }
-
-  async syncGuild(guildId) {
-    if (!this.enabled || this.stopped || this.syncing.has(guildId)) return;
-    this.syncing.add(guildId);
-    try { await this.enqueue(guildId, () => this.refreshGuild(guildId)); }
-    finally { this.syncing.delete(guildId); }
   }
 
   enqueue(guildId, task) {
     const previous = this.queues.get(guildId) ?? Promise.resolve();
     const next = previous.catch(() => undefined).then(task);
     this.queues.set(guildId, next);
-    void next.finally(() => {
-      if (this.queues.get(guildId) === next) this.queues.delete(guildId);
-    }).catch(() => undefined);
+    void next
+      .finally(() => {
+        if (this.queues.get(guildId) === next) this.queues.delete(guildId);
+      })
+      .catch(() => undefined);
     return next;
   }
 
-  async refreshGuild(guildId) {
-    try {
-      const remoteDocument = await this.readRemoteDocument(guildId);
-
-      for (const section of SECTION_NAMES) {
-        const key = sectionKey(guildId, section);
-        const remoteRaw = remoteDocument[section];
-
-        if (this.dirty.has(key)) {
-          await this.pushSection(guildId, section);
-          continue;
-        }
-
-        if (!remoteRaw) {
-          await this.seedSection(guildId, section);
-          continue;
-        }
-
-        let remote;
-        try {
-          remote = JSON.parse(remoteRaw);
-        } catch (error) {
-          this.logger.warn(
-            "SHARED_CONFIG_MALFORMED_SECTION",
-            "A malformed Sofra Panel configuration section was ignored.",
-            { guildId, section, message: error.message },
-          );
-          continue;
-        }
-
-        const previous = this.remoteCache.get(key);
-        if (previous && JSON.stringify(previous) === JSON.stringify(remote)) {
-          continue;
-        }
-
-        await this.applyRemoteSection(guildId, section, remote);
-        this.remoteCache.set(key, freezeCopy(remote));
-      }
-      const applied = Object.fromEntries(SECTION_NAMES.map((section) => {
-        const value = this.remoteCache.get(sectionKey(guildId, section));
-        return [section, value ? createHash("sha256").update(JSON.stringify(value)).digest("hex") : null];
-      }));
-      if (!this.client?.isReady || this.client.isReady()) {
-        await this.command(["SET", `sofra:guild:${guildId}:runtime`, JSON.stringify({ lastSyncedAt: Date.now(), applied }), "EX", "180"]);
-      }
-    } catch (error) {
-      this.logger.warn(
-        "SHARED_CONFIG_SYNC_FAILED",
-        "Sofra could not refresh dashboard settings; the last known local configuration remains active.",
-        { guildId, message: error.message },
-      );
-    }
-  }
-
-  async markDirty(guildId, section) {
+  async start(ids) {
     if (!this.enabled) return;
-    const key = sectionKey(guildId, section);
-    this.dirty.add(key);
-    this.versions.set(key, (this.versions.get(key) ?? 0) + 1);
-    try {
-      await this.enqueue(guildId, () => this.pushSection(guildId, section));
-    } catch (error) {
-      this.logger.warn(
-        "SHARED_CONFIG_PUSH_FAILED",
-        "A Discord-side configuration change was saved locally but could not yet be mirrored to Sofra Panel. It will be retried automatically.",
-        { guildId, section, message: error.message },
-      );
-    }
-  }
-
-  async seedSection(guildId, section) {
-    const local = this.snapshotSection(guildId, section);
-    // A dashboard save between HGETALL and seeding must not be overwritten.
-    const inserted = await this.command(["HSETNX", `sofra:guild:${guildId}:config`, section, JSON.stringify(local)]);
-    if (inserted) this.remoteCache.set(sectionKey(guildId, section), freezeCopy(local));
-  }
-
-  async pushSection(guildId, section) {
-    const key = sectionKey(guildId, section);
-    const version = this.versions.get(key);
-    const local = this.snapshotSection(guildId, section);
-    const remote = this.remoteCache.get(key);
-    const merged = section === "tickets"
-      ? {
-          ...(remote ?? {}),
-          ...local,
-          enabled: remote?.enabled !== false,
-          types: {
-            bug: remote?.types?.bug !== false,
-            report: remote?.types?.report !== false,
-            other: remote?.types?.other !== false,
-          },
+    const poll = async () => {
+      if (this.polling || this.stopped) return;
+      this.polling = true;
+      try {
+        for (const id of ids()) {
+          try {
+            await this.enqueue(id, () => this.refresh(id));
+          } catch {
+            this.status.set(id, "Offline. Discord settings are saved locally.");
+          }
         }
-      : local;
+      } finally {
+        this.polling = false;
+      }
+    };
+    this.timer = setInterval(poll, this.pollMs);
+    this.timer.unref();
+    await poll();
+  }
 
-    await this.writeRemoteSection(guildId, section, merged);
-    this.remoteCache.set(key, freezeCopy(merged));
-    if (this.versions.get(key) === version) this.dirty.delete(key);
+  stop() {
+    this.stopped = true;
+    clearInterval(this.timer);
+    return Promise.allSettled([...this.queues.values()]);
+  }
+
+  // The companion can issue unconditional HSETs. Never execute a remote
+  // configuration silently. Divergence requires an owner decision in Discord.
+  async refresh(id) {
+    const remote = await this.readRemoteDocument(id);
+    const applied = {};
+    const conflicts = [];
+    for (const section of SECTION_NAMES) {
+      const local = this.snapshotSection(id, section);
+      let raw = remote[section];
+      const db = this.levelStore.database;
+      const previous = db
+        .prepare("SELECT document FROM dashboard_base WHERE guild_id=? AND section=?")
+        .get(id, section);
+      if (raw == null && !previous) {
+        if (await this.seedSection(id, section, local)) raw = JSON.stringify(local);
+      } else if (previous && previous.document === raw && !isDeepStrictEqual(JSON.parse(raw), local)) {
+        if (await this.compareWrite(id, section, raw, local)) raw = JSON.stringify(local);
+      }
+      if (!raw || !isDeepStrictEqual(JSON.parse(raw), local)) {
+        applied[section] = null;
+        conflicts.push(section);
+        continue;
+      }
+      if (previous?.document !== raw)
+        db.prepare("INSERT OR REPLACE INTO dashboard_base VALUES (?,?,?)").run(id, section, raw);
+      applied[section] = createHash("sha256").update(raw).digest("hex");
+    }
+    this.status.set(
+      id,
+      conflicts.length ? "Review in Setup: " + conflicts.join(", ") : "Matched at last check",
+    );
+    if (!this.stopped)
+      await this.command([
+        "SET",
+        "sofra:guild:" + id + ":runtime",
+        JSON.stringify({ lastSyncedAt: Date.now(), applied }),
+        "EX",
+        "180",
+      ]);
+  }
+
+  async seedSection(id, section, local = this.snapshotSection(id, section)) {
+    if (!studio(id) || !SECTION_NAMES.includes(section)) throw new SetupError("Unknown destination.");
+    return this.command(["HSETNX", "sofra:guild:" + id + ":config", section, JSON.stringify(local)]);
+  }
+
+  async compareWrite(id, section, raw, local) {
+    if (!studio(id) || !SECTION_NAMES.includes(section)) throw new SetupError("Unknown destination.");
+    if (raw == null) return this.seedSection(id, section, local);
+    return this.command([
+      "EVAL",
+      "if redis.call('hget',KEYS[1],ARGV[1])~=ARGV[2] then return 0 end " +
+        "redis.call('hset',KEYS[1],ARGV[1],ARGV[3],'updatedAt',ARGV[4]) return 1",
+      "1",
+      "sofra:guild:" + id + ":config",
+      section,
+      raw,
+      JSON.stringify(local),
+      String(Date.now()),
+    ]);
   }
 
   snapshotSection(guildId, section) {
@@ -353,54 +173,6 @@ export class SharedConfigSync {
       return this.levelStore.getTicketConfig(guildId);
     }
     throw new Error(`Unsupported shared configuration section: ${section}`);
-  }
-
-  async applyRemoteSection(guildId, section, remote) {
-    if (!remote || typeof remote !== "object" || Array.isArray(remote)) {
-      throw new Error(`Remote ${section} configuration is not an object.`);
-    }
-
-    if (section === "welcome") {
-      await this.applyWelcome(guildId, remote);
-      return;
-    }
-    if (section === "levels") {
-      this.applyLevels(guildId, remote);
-      return;
-    }
-    if (section === "automod") {
-      this.applyAutomod(guildId, remote);
-      return;
-    }
-    if (section === "autorole") {
-      this.applyAutoRole(guildId, remote);
-      return;
-    }
-    if (section === "booster") {
-      this.applyBooster(guildId, remote);
-      return;
-    }
-    if (section === "modlog") {
-      this.applyModLog(guildId, remote);
-      return;
-    }
-    if (section === "tickets") {
-      this.applyTickets(guildId, remote);
-    }
-  }
-
-  async applyWelcome(guildId, remote) {
-    await this.welcomeStore.setChannel(guildId, remote.channelId ?? null);
-    await this.welcomeStore.setCustomization(guildId, {
-      randomMessages: remote.randomMessages !== false,
-      messageTemplate: remote.messageTemplate ?? null,
-      embedTitle: remote.embedTitle ?? null,
-      embedDescription: remote.embedDescription ?? null,
-      color: remote.color ?? null,
-      imageUrl: remote.imageUrl ?? null,
-      thumbnailMode: remote.thumbnailMode ?? "member",
-    });
-    await this.welcomeStore.setEnabled(guildId, remote.enabled === true);
   }
 
   applyLevels(guildId, remote) {
@@ -524,68 +296,23 @@ export class SharedConfigSync {
     this.levelStore.setAutoRoleEnabled(guildId, remote.enabled === true && Boolean(remote.roleId));
   }
 
-  applyBooster(guildId, remote) {
-    if (remote.roleId && remote.channelId) {
-      this.levelStore.setBoosterConfig(guildId, {
-        roleId: remote.roleId,
-        channelId: remote.channelId,
-      });
-    } else {
-      if (!remote.roleId) this.levelStore.clearBoosterRole(guildId);
-      if (!remote.channelId) this.levelStore.clearBoosterChannel(guildId);
-    }
-    this.levelStore.setBoosterEnabled(
-      guildId,
-      remote.enabled === true && Boolean(remote.roleId && remote.channelId),
-    );
-  }
-
   applyModLog(guildId, remote) {
     if (remote.channelId) this.levelStore.setModLogChannel(guildId, remote.channelId);
     else this.levelStore.clearModLogChannel(guildId);
     this.levelStore.setModLogEnabled(guildId, remote.enabled === true && Boolean(remote.channelId));
   }
 
-  applyTickets(guildId, remote) {
-    // Keep disabled states across restarts even when Redis is unavailable.
-    this.levelStore.setTicketOptions(guildId, remote);
-    if (
-      remote.panelChannelId &&
-      remote.panelMessageId &&
-      remote.categoryId &&
-      Array.isArray(remote.staffRoleIds) &&
-      remote.staffRoleIds.length > 0
-    ) {
-      this.levelStore.setTicketConfig({
-        guildId,
-        panelChannelId: remote.panelChannelId,
-        panelMessageId: remote.panelMessageId,
-        categoryId: remote.categoryId,
-        staffRoleIds: remote.staffRoleIds,
-      });
-    }
-  }
-
   async readRemoteDocument(guildId) {
+    if (!studio(guildId)) throw new SetupError("Unknown server.");
     const result = await this.command(["HGETALL", `sofra:guild:${guildId}:config`]);
     return parseHgetall(result);
-  }
-
-  async writeRemoteSection(guildId, section, value) {
-    await this.command([
-      "HSET",
-      `sofra:guild:${guildId}:config`,
-      section,
-      JSON.stringify(value),
-      "updatedAt",
-      String(Date.now()),
-    ]);
   }
 
   async command(args) {
     if (!this.enabled) throw new Error("Shared configuration is disabled.");
     const response = await fetch(this.url, {
       method: "POST",
+      redirect: "error",
       headers: {
         Authorization: `Bearer ${this.token}`,
         "Content-Type": "application/json",
@@ -598,7 +325,7 @@ export class SharedConfigSync {
       throw new Error(`Upstash REST request failed with HTTP ${response.status}.`);
     }
     const payload = await response.json();
-    if (payload.error) throw new Error(`Upstash Redis error: ${payload.error}`);
+    if (payload.error) throw new Error("Shared store rejected the command.");
     return payload.result;
   }
 }
