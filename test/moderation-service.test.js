@@ -54,7 +54,7 @@ function fixture() {
     roles: { everyone },
     members: {
       me: botMember,
-      fetch: async (id) => {
+      fetch: async (id) => { id = id.user ?? id;
         if (id === BOT_ID) return botMember;
         if (id === MODERATOR_ID) return actor;
         if (id === MEMBER_ID) return member;
@@ -62,6 +62,7 @@ function fixture() {
       },
     },
   };
+  actor.guild = guild;
   let warningTotal = 0;
   let lockdown = null;
   const store = {
@@ -188,7 +189,7 @@ test("lockdown and unlock restore the exact prior Send Messages state", async ()
     },
     permissionsFor: () =>
       new PermissionsBitField(
-        PermissionFlagsBits.ManageChannels | PermissionFlagsBits.ManageRoles,
+        PermissionFlagsBits.ViewChannel | PermissionFlagsBits.ManageChannels | PermissionFlagsBits.ManageRoles,
       ),
     setRateLimitPerUser: async () => {},
   };
@@ -236,7 +237,7 @@ test("runtime permission guard rejects unauthorized /mod actions", async () => {
 
 test("role hierarchy prevents moderators from acting on higher members", async () => {
   const current = fixture();
-  current.guild.members.fetch = async (id) => {
+  current.guild.members.fetch = async (id) => { id = id.user ?? id;
     if (id === MODERATOR_ID) {
       return { id, roles: { highest: { comparePositionTo: () => -1 } } };
     }

@@ -1,3 +1,4 @@
+import { mono, safeGrant, screened } from "../studios.js";
 import {
   ChannelType,
   EmbedBuilder,
@@ -37,6 +38,11 @@ function validateChannel(guild, channel) {
 }
 
 export function buildBoosterThankYouEmbeds({ member, message, iconURL = null, timestamp = Date.now() }) {
+  if (mono(member.guild?.id)) {
+    return [new EmbedBuilder().setColor(0x808080).setTitle("Server boost")
+      .setDescription("Thank you for supporting " + member.guild.name + ", " + member + ".")
+      .setTimestamp(timestamp)];
+  }
   const thanks = new EmbedBuilder()
     .setColor(SOFRA_PINK)
     .setAuthor({ name: `♡ Thanks for supporting ${member.guild?.name ?? "this community"}!`.slice(0, 256) })
@@ -174,7 +180,9 @@ export class BoosterService {
         this.logger.warn("BOOSTER_ROLE_INVALID", "A booster role update was skipped because its configuration is invalid.", { guildId: newMember.guild.id, memberId: newMember.id, reason: roleInspection.reason });
         return;
       }
+      if (!safeGrant(newMember.guild, role, this.store)) return;
       if (startedBoosting) {
+        if (!screened(newMember)) return;
         if (!newMember.roles.cache.has(role.id)) {
           await newMember.roles.add(role, "Sofra Server Booster role assignment");
         }

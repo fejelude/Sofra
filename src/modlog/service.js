@@ -1,3 +1,5 @@
+import { privateChannel } from "../studios.js";
+import { branded } from "../brand.js";
 import {
   AuditLogEvent,
   ChannelType,
@@ -405,7 +407,7 @@ export class ModLogService {
       const channel = await this.resolveChannel(guild, config.channelId);
       if (!this.validateChannel(guild, channel).valid) return false;
       await channel.send({
-        embeds: [buildTicketLogEmbed(payload)],
+        embeds: [branded(guild.id, buildTicketLogEmbed(payload))],
         allowedMentions: { parse: [] },
       });
       return true;
@@ -427,7 +429,7 @@ export class ModLogService {
     const channel = await this.resolveChannel(guild, config.channelId);
     if (!this.validateChannel(guild, channel).valid) return false;
     await channel.send({
-      embeds: [buildModLogEmbed(payload)],
+      embeds: [branded(guild.id, buildModLogEmbed(payload))],
       allowedMentions: { parse: [] },
     });
     return true;
@@ -543,6 +545,7 @@ export class ModLogService {
     ) {
       return { valid: false, missing: ["valid text channel"] };
     }
+    if (!privateChannel(guild, channel)) missing.push("private staff access");
     const permissions = channel.permissionsFor(guild.members.me);
     const names = new Map([
       [PermissionFlagsBits.ViewChannel, "View Channel"],
@@ -558,8 +561,7 @@ export class ModLogService {
   async resolveChannel(guild, channelId) {
     if (!channelId) return null;
     return (
-      guild.channels.cache.get(channelId) ??
-      (await guild.channels.fetch(channelId).catch(() => null))
+      await guild.channels.fetch(channelId, { force: true }).catch(() => null)
     );
   }
 

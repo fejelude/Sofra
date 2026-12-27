@@ -1,3 +1,4 @@
+import { mono } from "../studios.js";
 import {
   ActionRowBuilder,
   ChannelType,
@@ -36,7 +37,7 @@ function optionalHttpsUrl(value) {
   if (!value.trim()) return null;
   try {
     const url = new URL(value.trim());
-    return url.protocol === "https:" ? url.toString() : false;
+    return url.protocol === "https:" && !url.username && !url.password && !/webhooks/i.test(url.pathname) ? url.toString() : false;
   } catch {
     return false;
   }
@@ -230,7 +231,7 @@ export class CommunityService {
 
     const modal = new ModalBuilder()
       .setCustomId(`${EMBED_MODAL_PREFIX}${channel.id}`)
-      .setTitle("♡ Build a Sofra announcement")
+      .setTitle(mono(interaction.guildId) ? "New announcement" : "♡ Build a Sofra announcement")
       .addComponents(
         textInput({
           id: "title",
@@ -238,7 +239,7 @@ export class CommunityService {
           style: TextInputStyle.Short,
           required: false,
           maxLength: 256,
-          placeholder: "A lovely announcement 🎀",
+          placeholder: mono(interaction.guildId) ? "Announcement title" : "A lovely announcement 🎀",
         }),
         textInput({
           id: "description",
@@ -254,7 +255,7 @@ export class CommunityService {
           style: TextInputStyle.Short,
           required: false,
           maxLength: 7,
-          placeholder: "#F4A7C2",
+          placeholder: mono(interaction.guildId) ? "#808080" : "#F4A7C2",
         }),
         textInput({
           id: "footer",
@@ -262,7 +263,7 @@ export class CommunityService {
           style: TextInputStyle.Short,
           required: false,
           maxLength: 2_048,
-          placeholder: "Itsmefeje Studios ♡",
+          placeholder: mono(interaction.guildId) ? "TwinShift Studios" : "itsmefeje Studios ♡",
         }),
         textInput({
           id: "image",
@@ -298,6 +299,12 @@ export class CommunityService {
         await interaction.editReply("The destination channel is missing or unsupported.");
         return;
       }
+      const actor = await interaction.guild.members.fetch({ user: interaction.user.id, force: true });
+      if (!channel.permissionsFor(actor)?.has([PermissionFlagsBits.ManageMessages, PermissionFlagsBits.ViewChannel,
+        PermissionFlagsBits.SendMessages, PermissionFlagsBits.EmbedLinks])) {
+        await interaction.editReply("You need Manage Messages, View Channel, Send Messages and Embed Links at the destination.");
+        return;
+      }
       const permissions = channel.permissionsFor(interaction.guild.members.me);
       if (
         !permissions?.has(PermissionFlagsBits.ViewChannel) ||
@@ -315,6 +322,10 @@ export class CommunityService {
       const color = parseColor(interaction.fields.getTextInputValue("color"));
       const footer = interaction.fields.getTextInputValue("footer").trim();
       const imageUrl = optionalHttpsUrl(interaction.fields.getTextInputValue("image"));
+      if (!description || title.length + description.length + footer.length > 6000) {
+        await interaction.editReply("Add an announcement and keep the combined title, text and footer under 6,001 characters.");
+        return;
+      }
       if (color === null) {
         await interaction.editReply("Use a six-digit hex color such as `#F4A7C2`.");
         return;
@@ -325,7 +336,7 @@ export class CommunityService {
       }
 
       const embed = new EmbedBuilder()
-        .setColor(color)
+        .setColor(mono(interaction.guildId) ? 0x808080 : color)
         .setDescription(description)
         .setTimestamp();
       if (title) embed.setTitle(title);
@@ -369,7 +380,7 @@ export class CommunityService {
     const answers = [];
     for (let index = 1; index <= 5; index += 1) {
       const answer = interaction.options.getString(`option-${index}`)?.trim();
-      if (answer) answers.push({ text: answer, emoji: POLL_EMOJIS[index - 1] });
+      if (answer) answers.push(mono(interaction.guildId) ? { text: answer } : { text: answer, emoji: POLL_EMOJIS[index - 1] });
     }
     if (!question || answers.length < 2) {
       await interaction.reply({

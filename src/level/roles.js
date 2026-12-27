@@ -1,3 +1,4 @@
+import { safeGrant, screened } from "../studios.js";
 import { PermissionFlagsBits } from "discord.js";
 
 async function resolveBotMember(guild, clientUserId) {
@@ -61,7 +62,8 @@ export async function inspectRewardRole({
   return { valid: true, reason: "The reward role is manageable." };
 }
 
-export async function grantEligibleRoleRewards({ member, rewards, level, logger }) {
+export async function grantEligibleRoleRewards({ member, rewards, level, logger, store }) {
+  if (!screened(member)) return [];
   const eligible = rewards.filter((reward) => reward.requiredLevel <= level);
   if (eligible.length === 0) {
     return [];
@@ -99,7 +101,7 @@ export async function grantEligibleRoleRewards({ member, rewards, level, logger 
     }
 
     if (
-      !role ||
+      !safeGrant(member.guild, role, store) ||
       role.managed ||
       role.id === member.guild.id ||
       botMember.roles.highest.comparePositionTo(role) <= 0
@@ -124,23 +126,16 @@ export async function grantEligibleRoleRewards({ member, rewards, level, logger 
     return [];
   }
 
-  try {
-    await member.roles.add(
-      assignable,
-      `Sofra level rewards unlocked at level ${level}`,
-    );
-    return assignable;
-  } catch (error) {
-    logger.error(
-      "LEVEL_ROLE_REWARD_FAILED",
-      "Discord rejected an automatic level role assignment.",
-      error,
-      {
-        guildId: member.guild.id,
-        memberId: member.id,
-        roleIds: assignable.map((role) => role.id),
-      },
-    );
-    return [];
+  // Passing an array replaces the full membership and can undo concurrent edits.
+  const granted = [];
+  for (const role of assignable) {
+    try {
+      await member.roles.add(role, "Sofra level reward " + level);
+      granted.push(role);
+    } catch (error) {
+      logger.error("LEVEL_ROLE_REWARD_FAILED", "", error,
+        { guildId: member.guild.id, memberId: member.id, roleId: role.id });
+    }
   }
+  return granted;
 }

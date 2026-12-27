@@ -1,3 +1,5 @@
+import { mono } from "../studios.js";
+import { branded } from "../brand.js";
 import {
   EmbedBuilder,
   MessageFlags,
@@ -107,7 +109,10 @@ export class ModerationService {
 
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
-      if (!interaction.memberPermissions?.has(COMMAND_PERMISSIONS[command])) {
+      const actor = await interaction.guild.members.fetch({ user: interaction.user.id, force: true });
+      if (actor.id !== interaction.user.id || actor.guild.id !== interaction.guild.id ||
+          !interaction.memberPermissions?.has(COMMAND_PERMISSIONS[command]) ||
+          !interaction.channel?.permissionsFor(actor)?.has(COMMAND_PERMISSIONS[command])) {
         await interaction.editReply(
           "You do not have the Discord permission required for that moderation action.",
         );
@@ -431,7 +436,8 @@ export class ModerationService {
         { reason: auditReason(interaction, reason) },
       );
     } catch (error) {
-      this.store.removeLockdown(interaction.guild.id, channel.id);
+      // A timeout may have followed a successful edit. Keep restoration data.
+      if (error.status >= 400 && error.status < 500) this.store.removeLockdown(interaction.guild.id, channel.id);
       throw error;
     }
     await this.logAction(interaction, {
@@ -512,7 +518,7 @@ export class ModerationService {
 
   async resolveTargetMember(interaction) {
     const user = targetUser(interaction);
-    const member = await interaction.guild.members.fetch(user.id).catch(() => null);
+    const member = await interaction.guild.members.fetch({ user: user.id, force: true }).catch(() => null);
     if (!member) {
       await interaction.editReply("That user is not currently a member of this server.");
     }
@@ -528,7 +534,11 @@ export class ModerationService {
       await interaction.editReply(`Sofra cannot ${action} that user.`);
       return false;
     }
-    const member = await interaction.guild.members.fetch(user.id).catch(() => null);
+    let member;
+    try { member = await interaction.guild.members.fetch({ user: user.id, force: true }); }
+    catch (error) {
+      if (error.code !== 10007) throw error; // Only "Unknown Member" proves absence.
+    }
     return member ? this.canActOnMember(interaction, member, action) : true;
   }
 
@@ -543,7 +553,7 @@ export class ModerationService {
     }
 
     const [actor, bot] = await Promise.all([
-      interaction.guild.members.fetch(interaction.user.id),
+      interaction.guild.members.fetch({ user: interaction.user.id, force: true }),
       interaction.guild.members.me ?? interaction.guild.members.fetch(this.client.user.id),
     ]);
     if (
@@ -580,6 +590,12 @@ export class ModerationService {
       await interaction.editReply("Choose a regular text or announcement channel.");
       return false;
     }
+    const actor = await interaction.guild.members.fetch({ user: interaction.user.id, force: true });
+    if (!channel.permissionsFor(actor)?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ManageChannels,
+      ...(needsSlowmode ? [] : [PermissionFlagsBits.ManageRoles])])) {
+      await interaction.editReply("You need matching channel permissions at the destination.");
+      return false;
+    }
     const permissions = channel.permissionsFor(interaction.guild.members.me);
     const requiredPermission = needsSlowmode
       ? PermissionFlagsBits.ManageChannels
@@ -602,13 +618,13 @@ export class ModerationService {
       .setTitle(`୨୧ ${action}`)
       .setDescription(
         `This moderation action was issued in **${escapeMarkdown(guild.name)}**.\n\n` +
-          `🌸 **Reason**\n${displayReason(reason)}\n\n` +
-          `☁️ ${detail}`,
+          `${mono(guild.id) ? "" : "🌸 "}**Reason**\n${displayReason(reason)}\n\n` +
+          `${mono(guild.id) ? "" : "☁️ "}${detail}`,
       )
       .setFooter({ text: "Please follow the server rules • Sofra ♡" })
       .setTimestamp();
     try {
-      await user.send({ embeds: [embed], allowedMentions: { parse: [] } });
+      await user.send({ embeds: [branded(guild.id, embed)], allowedMentions: { parse: [] } });
       return true;
     } catch {
       return false;

@@ -15,7 +15,7 @@ export function defaultCategorySettings(preset = "moderate") {
 export function detectContent(content, customWords = [], options = {}) {
   const normalized = normalizeText(content);
   const whitelist = customWords.filter((r) => (r.severity ?? r.tier) === 0).map((r) => normalizedTerm(r.term ?? r.word));
-  if (whitelist.some((term) => boundaryMatch(normalized.spaced, term))) return Object.freeze({ matched: false, normalized, matches: [] });
+  if (whitelist.includes(normalized.spaced)) return Object.freeze({ matched: false, normalized, matches: [] });
   const custom = customWords.filter((r) => (r.severity ?? r.tier) > 0).map((r, i) => compile({ term: r.term ?? r.word, severity: r.severity ?? (5 - r.tier), category: r.category ?? "custom", confidence: r.confidence ?? 0.9, actionOverride: r.actionOverride }, i));
   const settings = options.categories ?? defaultCategorySettings(options.preset);
   const target = Boolean(options.targeted || options.mentionCount > 0 || /\b(?:you|your|you're|youre)\b/u.test(normalized.spaced));

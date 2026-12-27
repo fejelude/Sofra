@@ -8,6 +8,11 @@ import {
   PermissionFlagsBits,
 } from "discord.js";
 
+import { privateChannel } from "../studios.js";
+import { branded, components as themeRows } from "../brand.js";
+import { ticketResources } from "../validate.js";
+import { randomUUID } from "node:crypto";
+
 const SOFRA_PINK = 0xf4a7c2;
 const TYPES = Object.freeze({
   bug: {
@@ -71,25 +76,30 @@ export function buildTicketPanel(config = {}) {
     .setAuthor({ name: "♡ Sofra Support Center" })
     .setTitle("🎫 How can we help you?")
     .setDescription(
-      "Choose the ticket type that best matches your concern. Sofra will create a private channel visible only to you and the staff team.",
+      "Choose the ticket type that best matches your concern. Sofra will create a private channel for you and authorized staff. Server administrators also have access.",
     )
     .addFields(...activeTypes.map(([type]) => fields[type]))
     .setFooter({ text: "One open ticket per type, per member • Sofra ♡" });
 
-  const components = activeTypes.length > 0
-    ? [
-        new ActionRowBuilder().addComponents(
-          ...activeTypes.map(([type, details]) =>
-            new ButtonBuilder()
-              .setCustomId(`ticket:create:${type}`)
-              .setLabel(type === "other" ? "Others" : `${details.name}s`)
-              .setEmoji(details.emoji)
-              .setStyle(details.style),
+  const components =
+    activeTypes.length > 0
+      ? [
+          new ActionRowBuilder().addComponents(
+            ...activeTypes.map(([type, details]) =>
+              new ButtonBuilder()
+                .setCustomId(`ticket:create:${type}`)
+                .setLabel(type === "other" ? "Others" : `${details.name}s`)
+                .setEmoji(details.emoji)
+                .setStyle(details.style),
+            ),
           ),
-        ),
-      ]
-    : [];
-  return { embeds: [panel], components, allowedMentions: { parse: [] } };
+        ]
+      : [];
+  return {
+    embeds: [branded(config.guildId, panel)],
+    components: themeRows(config.guildId, components),
+    allowedMentions: { parse: [] },
+  };
 }
 
 export function buildTicketInformation(ticket) {
@@ -120,7 +130,7 @@ export function buildTicketInformation(ticket) {
     )
     .setFooter({ text: "Sofra ♡ Support Ticket" })
     .setTimestamp(ticket.createdAt);
-  return embed;
+  return branded(ticket.guildId, embed);
 }
 
 function ticketControls(ticket) {
@@ -158,16 +168,13 @@ export class TicketService {
     this.store = store;
     this.logger = logger;
     this.modLogService = modLogService;
+    this.confirmations = new Map();
   }
 
   async handleInteraction(interaction) {
-    const isSetup = interaction.isChatInputCommand() && interaction.commandName === "ticket";
-    const isTicketButton = interaction.isButton() && interaction.customId.startsWith("ticket:");
-    if (!isSetup && !isTicketButton) return false;
-
+    if (!interaction.isButton() || !interaction.customId.startsWith("ticket:")) return false;
     try {
-      if (isSetup) await this.setup(interaction);
-      else await this.handleButton(interaction);
+      await this.handleButton(interaction);
     } catch (error) {
       this.logger.error("TICKET_INTERACTION_FAILED", "A ticket interaction failed safely.", error, {
         guildId: interaction.guildId,
@@ -179,121 +186,12 @@ export class TicketService {
     return true;
   }
 
-  async setup(interaction) {
-    if (!interaction.inGuild() || !interaction.guild) {
-      await interaction.reply({ content: "Tickets can only be configured in a server.", flags: MessageFlags.Ephemeral });
-      return;
-    }
-    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-    if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
-      await interaction.editReply("You need **Manage Server** to configure tickets.");
-      return;
-    }
-    if (!this.store.getHealth().ok) {
-      await interaction.editReply("Ticket storage is unavailable. Check disk space and the Wispbyte console.");
-      return;
-    }
-    const bot = interaction.guild.members.me;
-    if (!bot?.permissions.has(PermissionFlagsBits.ManageChannels)) {
-      await interaction.editReply("Sofra needs **Manage Channels** to create and manage private tickets.");
-      return;
-    }
-
-    const panelChannel = interaction.options.getChannel("panel-channel", true);
-    const category = interaction.options.getChannel("ticket-category", true);
-    const roleIds = [
-      ...new Set(
-        ["staff-role", "staff-role-2", "staff-role-3", "staff-role-4", "staff-role-5"]
-          .map((name) => interaction.options.getRole(name))
-          .filter(Boolean)
-          .map((role) => role.id),
-      ),
-    ];
-    const staffLogOption = interaction.options.getChannel("staff-logs");
-    if (category.type !== ChannelType.GuildCategory || panelChannel.type !== ChannelType.GuildText) {
-      await interaction.editReply("Choose a normal text channel and a valid ticket category.");
-      return;
-    }
-    if (roleIds.includes(interaction.guild.roles.everyone.id)) {
-      await interaction.editReply("`@everyone` cannot be a ticket staff role because tickets must remain private.");
-      return;
-    }
-    const panelPermissions = panelChannel.permissionsFor(bot);
-    const missingPanelPermission = [
-      PermissionFlagsBits.ViewChannel,
-      PermissionFlagsBits.SendMessages,
-      PermissionFlagsBits.EmbedLinks,
-    ].some((permission) => !panelPermissions?.has(permission));
-    if (missingPanelPermission) {
-      await interaction.editReply("Sofra needs **View Channel**, **Send Messages**, and **Embed Links** in the panel channel.");
-      return;
-    }
-    const categoryPermissions = category.permissionsFor(bot);
-    if (
-      !categoryPermissions?.has(PermissionFlagsBits.ViewChannel) ||
-      !categoryPermissions.has(PermissionFlagsBits.ManageChannels)
-    ) {
-      await interaction.editReply(
-        "Sofra needs **View Channel** and **Manage Channels** in the selected ticket category.",
-      );
-      return;
-    }
-
-    const previousTicketConfig = this.store.getTicketConfig(interaction.guild.id);
-    const existingLogs = this.store.getModLogConfig(interaction.guild.id);
-    const staffLogChannel = staffLogOption ?? (await this.modLogService.resolveChannel(interaction.guild, existingLogs.channelId));
-    const logValidation = this.modLogService.validateChannel(interaction.guild, staffLogChannel);
-    if (!logValidation.valid) {
-      await interaction.editReply(
-        "Select a valid `staff-logs` channel, or configure one first with `/modlog setup`. Ticket events require the shared Staff Logs system.",
-      );
-      return;
-    }
-
-    const panelMessage = await panelChannel.send({
-      ...buildTicketPanel(previousTicketConfig),
-      allowedMentions: { parse: [] },
-    });
-    try {
-      this.store.setTicketConfig({
-        guildId: interaction.guild.id,
-        panelChannelId: panelChannel.id,
-        panelMessageId: panelMessage.id,
-        categoryId: category.id,
-        staffRoleIds: roleIds,
-      });
-      if (staffLogOption) this.store.setModLogChannel(interaction.guild.id, staffLogOption.id);
-      this.store.setModLogEnabled(interaction.guild.id, true);
-    } catch (error) {
-      await panelMessage.delete().catch(() => undefined);
-      throw error;
-    }
-    if (
-      previousTicketConfig.panelMessageId &&
-      previousTicketConfig.panelMessageId !== panelMessage.id &&
-      previousTicketConfig.panelChannelId
-    ) {
-      const previousChannel =
-        interaction.guild.channels.cache.get(previousTicketConfig.panelChannelId) ??
-        (await interaction.guild.channels
-          .fetch(previousTicketConfig.panelChannelId)
-          .catch(() => null));
-      if (previousChannel?.messages?.fetch) {
-        const previousMessage = await previousChannel.messages
-          .fetch(previousTicketConfig.panelMessageId)
-          .catch(() => null);
-        if (previousMessage) await previousMessage.delete().catch(() => undefined);
-      }
-    }
-
-    await interaction.editReply(
-      `🎀 Ticket panel posted in ${panelChannel}. New tickets will be created under **${category.name}**, visible to ${roleIds.map((id) => `<@&${id}>`).join(", ")}, with events sent to ${staffLogChannel}.`,
-    );
-  }
-
   async handleButton(interaction) {
     if (!interaction.inGuild() || !interaction.guild) {
-      await interaction.reply({ content: "Ticket controls only work inside the server.", flags: MessageFlags.Ephemeral });
+      await interaction.reply({
+        content: "Ticket controls only work inside the server.",
+        flags: MessageFlags.Ephemeral,
+      });
       return;
     }
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
@@ -311,7 +209,14 @@ export class TicketService {
       await interaction.editReply("This channel is not an active Sofra ticket.");
       return;
     }
-    if (!this.isStaff(interaction)) {
+    const config = this.store.getTicketConfig(interaction.guild.id);
+    const confirmation = ["delete-confirm", "delete-cancel"].includes(action);
+    const current = await interaction.guild.channels.fetch(interaction.channelId, { force: true });
+    if (
+      (!confirmation && interaction.message.id !== ticket.controlMessageId) ||
+      !privateChannel(interaction.guild, current, config.staffRoleIds, ticket.creatorId) ||
+      !(await this.isStaff(interaction))
+    ) {
       await interaction.editReply("Only configured ticket staff can use these controls.");
       return;
     }
@@ -319,14 +224,21 @@ export class TicketService {
     else if (action === "close") await this.close(interaction, ticket);
     else if (action === "reopen") await this.reopen(interaction, ticket);
     else if (action === "delete") await this.confirmDelete(interaction, ticket);
-    else if (action === "delete-confirm") await this.delete(interaction, ticket);
-    else if (action === "delete-cancel") await interaction.editReply("Ticket deletion cancelled.");
+    else if (action === "delete-confirm") {
+      const pending = this.confirmations.get(type);
+      this.confirmations.delete(type);
+      if (pending?.key !== this.confirmationKey(interaction, ticket) || pending.expires <= Date.now()) {
+        await interaction.editReply("This confirmation expired. Review the ticket again.");
+        return;
+      }
+      await this.delete(interaction, ticket);
+    } else if (action === "delete-cancel") await interaction.editReply("Ticket deletion cancelled.");
     else await interaction.editReply("That ticket control is no longer supported.");
   }
 
   async create(interaction, type) {
     const details = TYPES[type];
-    if (!details) {
+    if (!Object.hasOwn(TYPES, type)) {
       await interaction.editReply("That ticket type is invalid. Please use the current ticket panel.");
       return;
     }
@@ -336,23 +248,32 @@ export class TicketService {
       return;
     }
     if (config.types?.[type] === false) {
-      await interaction.editReply("That ticket type is currently disabled. Please use the current ticket panel.");
+      await interaction.editReply(
+        "That ticket type is currently disabled. Please use the current ticket panel.",
+      );
       return;
     }
-    const category = config.categoryId
-      ? interaction.guild.channels.cache.get(config.categoryId) ?? await interaction.guild.channels.fetch(config.categoryId).catch(() => null)
-      : null;
-    if (!category || category.type !== ChannelType.GuildCategory) {
-      await interaction.editReply("The ticket category is missing. Please ask an administrator to run `/ticket-channel` again.");
+    const guild = interaction.guild;
+    if (
+      !config.panelMessageId ||
+      interaction.message.id !== config.panelMessageId ||
+      interaction.channelId !== config.panelChannelId ||
+      interaction.message.author.id !== this.client.user.id
+    ) {
+      await interaction.editReply("This panel has been replaced. Use the current support panel.");
       return;
     }
+    const [bot] = await Promise.all([guild.members.fetchMe({ force: true }), guild.roles.fetch()]);
+    const category = await ticketResources({ guild, bot, owner: true }, config, this.store);
     const reservation = this.store.createTicket({
       guildId: interaction.guild.id,
       creatorId: interaction.user.id,
       type,
     });
     if (!reservation.created) {
-      const existing = reservation.ticket?.channelId ? `<#${reservation.ticket.channelId}>` : "your ticket being created";
+      const existing = reservation.ticket?.channelId
+        ? `<#${reservation.ticket.channelId}>`
+        : "your ticket being created";
       await interaction.editReply(`You already have an open **${details.name}** ticket: ${existing}.`);
       return;
     }
@@ -382,33 +303,60 @@ export class TicketService {
         ],
         reason: `Sofra ticket #${ticketNumber(reservation.ticket.id)} created by ${interaction.user.tag}`,
       });
+      if (
+        !privateChannel(guild, channel, config.staffRoleIds, interaction.user.id) ||
+        channel.parentId !== category.id ||
+        !channel.permissionOverwrites.cache
+          .get(interaction.user.id)
+          ?.allow.has(PermissionFlagsBits.ViewChannel)
+      ) {
+        throw new Error("Ticket privacy could not be verified.");
+      }
       let ticket = this.store.activateTicket(interaction.guild.id, reservation.ticket.id, channel.id);
       if (!ticket) throw new Error("Ticket reservation could not be activated.");
       const controlMessage = await channel.send({
         content: `<@${interaction.user.id}>`,
         embeds: [buildTicketInformation(ticket)],
-        components: ticketControls(ticket),
+        components: themeRows(guild.id, ticketControls(ticket)),
         allowedMentions: { users: [interaction.user.id], roles: [], parse: [] },
       });
       ticket = this.store.setTicketControlMessage(interaction.guild.id, ticket.id, controlMessage.id);
-      await this.modLogService.logTicketEvent(interaction.guild, {
-        event: "created",
-        ticket,
-        channel,
-        timestamp: ticket.createdAt,
-      });
-      await interaction.editReply(`🩷 Your private **${details.name}** ticket is ready: ${channel}`);
+      if (!ticket) throw new Error("No control message saved.");
     } catch (error) {
-      this.store.deleteTicket(interaction.guild.id, reservation.ticket.id);
-      if (channel) await channel.delete("Rolling back an incomplete Sofra ticket").catch(() => undefined);
+      // An uncertain create may already exist in Discord. Keep the reservation for operator review.
+      if (
+        channel &&
+        (await channel.delete("Incomplete ticket setup").then(
+          () => true,
+          () => false,
+        ))
+      ) {
+        this.store.deleteTicket(guild.id, reservation.ticket.id);
+      } else if (!channel && error.status >= 400 && error.status < 500) {
+        this.store.deleteTicket(guild.id, reservation.ticket.id);
+      }
       throw error;
     }
+    const ticket = this.store.getTicketByChannel(guild.id, channel.id);
+    await this.modLogService.logTicketEvent(interaction.guild, {
+      event: "created",
+      ticket,
+      channel,
+      timestamp: ticket.createdAt,
+    });
+    await interaction.editReply(`🩷 Your private **${details.name}** ticket is ready: ${channel}`);
   }
 
-  isStaff(interaction) {
-    if (interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) return true;
-    const config = this.store.getTicketConfig(interaction.guild.id);
-    return config.staffRoleIds.some((roleId) => interaction.member?.roles?.cache?.has(roleId));
+  async isStaff(interaction) {
+    const guild = interaction.guild;
+    const actor = await guild.members.fetch({ user: interaction.user.id, force: true });
+    if (actor.guild.id !== guild.id || actor.pending) return false;
+    if (actor.id === guild.ownerId) return true;
+    return this.store
+      .getTicketConfig(guild.id)
+      .staffRoleIds.some(
+        (id) => id !== guild.id && actor.roles.cache.has(id) && !actor.roles.cache.get(id).managed,
+      );
   }
 
   async claim(interaction, ticket) {
@@ -423,7 +371,10 @@ export class TicketService {
     const updated = this.store.claimTicket(interaction.guild.id, ticket.id, interaction.user.id);
     await this.refreshControlMessage(interaction.channel, updated);
     await this.modLogService.logTicketEvent(interaction.guild, {
-      event: "claimed", ticket: updated, actor: interaction.user, channel: interaction.channel,
+      event: "claimed",
+      ticket: updated,
+      actor: interaction.user,
+      channel: interaction.channel,
     });
     await interaction.editReply(`👤 Ticket **#${ticketNumber(ticket.id)}** is now claimed by you.`);
   }
@@ -433,11 +384,18 @@ export class TicketService {
       await interaction.editReply("This ticket is already closed.");
       return;
     }
-    await interaction.channel.permissionOverwrites.edit(ticket.creatorId, { SendMessages: false }, { reason: `Ticket closed by ${interaction.user.tag}` });
+    await interaction.channel.permissionOverwrites.edit(
+      ticket.creatorId,
+      { SendMessages: false },
+      { reason: `Ticket closed by ${interaction.user.tag}` },
+    );
     const updated = this.store.closeTicket(interaction.guild.id, ticket.id, interaction.user.id);
     await this.refreshControlMessage(interaction.channel, updated);
     await this.modLogService.logTicketEvent(interaction.guild, {
-      event: "closed", ticket: updated, actor: interaction.user, channel: interaction.channel,
+      event: "closed",
+      ticket: updated,
+      actor: interaction.user,
+      channel: interaction.channel,
     });
     await interaction.editReply(`🔒 Ticket **#${ticketNumber(ticket.id)}** is closed. It was not deleted.`);
   }
@@ -449,21 +407,65 @@ export class TicketService {
     }
     const updated = this.store.reopenTicket(interaction.guild.id, ticket.id);
     if (!updated) {
-      await interaction.editReply("This ticket cannot be reopened because its creator already has another open ticket of the same type.");
+      await interaction.editReply(
+        "This ticket cannot be reopened because its creator already has another open ticket of the same type.",
+      );
       return;
     }
-    await interaction.channel.permissionOverwrites.edit(ticket.creatorId, { SendMessages: true }, { reason: `Ticket reopened by ${interaction.user.tag}` });
+    try {
+      await interaction.channel.permissionOverwrites.edit(
+        ticket.creatorId,
+        { SendMessages: true },
+        { reason: "Ticket reopened" },
+      );
+    } catch (error) {
+      this.store.closeTicket(
+        ticket.guildId,
+        ticket.id,
+        ticket.closedBy ?? interaction.user.id,
+        ticket.closedAt ?? Date.now(),
+      );
+      throw error;
+    }
     await this.refreshControlMessage(interaction.channel, updated);
     await this.modLogService.logTicketEvent(interaction.guild, {
-      event: "reopened", ticket: updated, actor: interaction.user, channel: interaction.channel,
+      event: "reopened",
+      ticket: updated,
+      actor: interaction.user,
+      channel: interaction.channel,
     });
     await interaction.editReply(`🔓 Ticket **#${ticketNumber(ticket.id)}** is open again.`);
   }
 
+  confirmationKey(i, ticket) {
+    return [
+      ticket.guildId,
+      ticket.id,
+      ticket.status,
+      ticket.claimedBy,
+      ticket.closedAt,
+      i.user.id,
+      i.channelId,
+    ].join(":");
+  }
+
   async confirmDelete(interaction, ticket) {
+    for (const [key, entry] of this.confirmations)
+      if (entry.expires <= Date.now()) this.confirmations.delete(key);
+    const nonce = randomUUID();
+    this.confirmations.set(nonce, {
+      key: this.confirmationKey(interaction, ticket),
+      expires: Date.now() + 60_000,
+    });
     const row = new ActionRowBuilder().addComponents(
-      new ButtonBuilder().setCustomId("ticket:delete-confirm").setLabel("Yes, delete permanently").setStyle(ButtonStyle.Danger),
-      new ButtonBuilder().setCustomId("ticket:delete-cancel").setLabel("Cancel").setStyle(ButtonStyle.Secondary),
+      new ButtonBuilder()
+        .setCustomId("ticket:delete-confirm:" + nonce)
+        .setLabel("Yes, delete permanently")
+        .setStyle(ButtonStyle.Danger),
+      new ButtonBuilder()
+        .setCustomId("ticket:delete-cancel")
+        .setLabel("Cancel")
+        .setStyle(ButtonStyle.Secondary),
     );
     await interaction.editReply({
       content: `Delete ticket **#${ticketNumber(ticket.id)}** and its entire channel permanently? This cannot be undone.`,
@@ -472,19 +474,26 @@ export class TicketService {
   }
 
   async delete(interaction, ticket) {
+    await interaction.channel.delete("Confirmed deletion of Sofra ticket " + ticket.id);
     const deleted = this.store.deleteTicket(interaction.guild.id, ticket.id);
+    if (!deleted) return;
     await this.modLogService.logTicketEvent(interaction.guild, {
-      event: "deleted", ticket: deleted, actor: interaction.user, channel: interaction.channel,
+      event: "deleted",
+      ticket: deleted,
+      actor: interaction.user,
+      channel: interaction.channel,
     });
-    await interaction.editReply(`🗑️ Deleting ticket **#${ticketNumber(ticket.id)}** now.`);
-    await interaction.channel.delete(`Ticket #${ticketNumber(ticket.id)} deleted by ${interaction.user.tag}`);
+    await interaction.editReply("Ticket deleted.");
   }
 
   async refreshControlMessage(channel, ticket) {
     if (!ticket?.controlMessageId || !channel?.messages?.fetch) return;
     const message = await channel.messages.fetch(ticket.controlMessageId).catch(() => null);
     if (!message) return;
-    await message.edit({ embeds: [buildTicketInformation(ticket)], components: ticketControls(ticket) });
+    await message.edit({
+      embeds: [buildTicketInformation(ticket)],
+      components: themeRows(ticket.guildId, ticketControls(ticket)),
+    });
   }
 
   async handleChannelDelete(channel) {
@@ -494,19 +503,28 @@ export class TicketService {
       if (!ticket || ticket.status === "deleted") return;
       const deleted = this.store.deleteTicket(channel.guild.id, ticket.id);
       await this.modLogService.logTicketEvent(channel.guild, {
-        event: "deleted", ticket: deleted, channel,
+        event: "deleted",
+        ticket: deleted,
+        channel,
       });
     } catch (error) {
-      this.logger.error("TICKET_CHANNEL_DELETE_FAILED", "A manually deleted ticket could not be recorded.", error, {
-        guildId: channel.guild.id,
-        channelId: channel.id,
-      });
+      this.logger.error(
+        "TICKET_CHANNEL_DELETE_FAILED",
+        "A manually deleted ticket could not be recorded.",
+        error,
+        {
+          guildId: channel.guild.id,
+          channelId: channel.id,
+        },
+      );
     }
   }
 
   async failureReply(interaction) {
-    const message = "Sofra couldn't complete that ticket action. Nothing else crashed—check permissions, storage, and the Wispbyte console.";
-    if (interaction.deferred || interaction.replied) await interaction.editReply({ content: message, components: [] }).catch(() => undefined);
+    const message =
+      "Ticket action interrupted. Check its current status and ask an admin to review /sofra → Setup → Tickets.";
+    if (interaction.deferred || interaction.replied)
+      await interaction.editReply({ content: message, components: [] }).catch(() => undefined);
     else await interaction.reply({ content: message, flags: MessageFlags.Ephemeral }).catch(() => undefined);
   }
 }
