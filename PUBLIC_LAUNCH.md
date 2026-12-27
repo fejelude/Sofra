@@ -1,147 +1,75 @@
-# Sofra: public-server audit and release guide
+# Sofra operator guide
 
-## Decision
+**This change is for review.** Merging code does not grant permission to deploy, install the bot, change roles, register commands or send messages. Check for external hosting auto-deploy hooks before merging. Existing public command and config history is described in the [audit](docs/audit.md).
 
-Keep the existing Node 24 / discord.js service and companion Vercel dashboard.
-The repository already has useful, tested guild-scoped modules. A rewrite would
-discard working permission checks, migrations, and moderation behavior. This
-release strengthens the public-server foundation and makes the product easier
-to configure. It does **not** implement the entire earlier feature wishlist or
-certify million-user capacity.
+## Host and access
 
-## Architecture reviewed
+Use a persistent disk with Node 24.15+ and `npm ci --ignore-scripts --omit=dev`. Start with `node index.js` only in an approved rollout. Use a secret manager or a private, ignored environment file. Keep diagnostics, database copies and inventory output out of Git and chat. No website or manual per-feature config files are required.
 
-- `src/index.js`: Discord gateway, service composition and event routing.
-- `src/level/store.js`: SQLite settings, XP, warnings, lockdowns, tickets.
-- `src/welcome/store.js`: serialized local JSON welcome configuration.
-- `src/shared-config.js`: Redis section documents mirrored into local stores.
-- Module commands/services: runtime authorization, hierarchy checks, embeds.
-- Portfolio `api/sofra`: Discord OAuth, server authorization, validation,
-  ticket panel writes and Redis settings.
-- Portfolio dashboard: vanilla JavaScript core plus branding/server-selector
-  layer; no framework migration is required to improve this deployment.
-
-## Findings and changes
-
-| Finding | Change |
+| Operator setting | Purpose |
 | --- | --- |
-| Discord command picker was too crowded | Replace separate onboarding/configuration command trees with a compact `/sofra` control center, ten top-level entry points, private setup/health views, and runtime permission checks |
-| No requested server-count presence | Watching presence, 15-second coalesced membership updates, periodic refresh, shard aggregation when managed shards are used |
-| Personal name triggers ran in all communities | Disabled unless `SOFRA_PERSONAL_GUILD_ID` explicitly scopes the feature |
-| Ticket copy promised studio-specific rewards | Neutral reports/support copy; remove expiring ticket banner URLs |
-| Booster branding/media assumed a studio server | Current server name/icon, no private media-message dependency |
-| AI persona concealed its external provider | Honest Gemini disclosure, no invented model identity or human impersonation |
-| AutoMod log-only detections could escalate | Early non-enforcement path: no deletion, warning, timeout, strike, kick or ban |
-| No behavioral traffic guard | Opt-in ten-second flood detection, duplicate fingerprint detection, mention threshold; bounded memory and guild isolation |
-| Repeated events could duplicate enforcement | Short-lived message-content fingerprint deduplication before side effects |
-| Config polling spawned requests for every guild | Four-guild worker bound, overlapping poll protection |
-| Push/seed races | Per-guild task queues, dirty-generation tracking, HSETNX initialization |
-| Dashboard could not distinguish storage from application | Expiring bot acknowledgements with per-section SHA-256 hashes |
-| Ticket disable/type flags vanished on offline restart | Persist dashboard ticket options in SQLite |
-| Interaction handler had an uncaught async path | Top-level handler logging and safe private failure response |
-| README contradicted dashboard implementation | Updated integration and deployment guidance |
+| `DISCORD_TOKEN` | Existing bot authentication. Never expose it in command lines, telemetry or documentation. |
+| `SOFRA_APPLICATION_ID` | Verified Discord application ID. The bot identity must agree. |
+| `SOFRA_APPROVED_GUILDS` | Comma-separated subset of the two registry IDs, as strings. Missing or unknown IDs prevent startup. `DISCORD_GUILD_ID` no longer controls registration. |
+| `SOFRA_STORAGE_MODE` | Explicitly select `single-host` for one isolated machine or `coordinated` for shared Upstash. Never mix modes or Redis deployments for a single bot. |
+| `LEVEL_DATABASE_PATH`, `WELCOME_CONFIG_PATH` | Defaults are `data/levels.sqlite` and `data/welcome-config.json`. Verify paths and mount identity before every deployment. |
+| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | Required together for coordinated operation. Use the existing HTTPS origin, non-evicting durable storage and restricted operator access. |
+| `SOFRA_CONFIG_POLL_MS` | Optional polling interval from 2,000 through 60,000 ms. Default 4,000 ms. Review cost and quotas. |
+| `GEMINI_API_KEY`, `GEMINI_MODEL` | Optional AI provider and model override. Default `gemini-3.6-flash`. Verify access, consent, budget and billing before enabling. |
+| `SOFRA_WEBSITE_URL` | Optional verified public HTTPS origin. Leave blank during maintenance. |
+| `SOFRA_PERSONAL_GUILD_ID` | Optional original studio opt-in for name reactions. Leave blank by default. |
 
-## New settings
+Guild registry IDs are `1540617362477162506` for itsmefeje Studios and `1586599042194870355` for TwinShift Studios. Never substitute a role ID for the application ID. The guild list is an operator boundary. Ordinary settings, previews and rollback live in Discord.
 
-- `SOFRA_WEBSITE_URL`: optional HTTPS origin for onboarding links.
-- `SOFRA_PERSONAL_GUILD_ID`: optional guild ID; leave blank for general public use.
-- AutoMod safety settings are configured through the dashboard instead of
-  being exposed as a large Discord subcommand tree. Log-only testing still
-  requires AutoMod's master toggle and staff logs for visible incidents.
-- Dashboard AutoMod traffic protection can detect flooding, four identical
-  messages within ten seconds, and configured mention limits. Defaults remain
-  seven messages per ten seconds and six mentions in a message; threshold
-  ranges remain 3–20.
-- Existing bypass roles and exempt channels apply to traffic protection.
-- Log-only mode keeps at most five incident logs per member per minute.
+### Audit before changing anything
 
-The new `automod_safety` and `ticket_options` tables are additive. Existing
-settings and member records are not deleted. Spam protection remains off until
-an administrator enables it. Live command registration now reconciles Discord
-to Sofra's exact desired command set, including deleting obsolete legacy
-commands; remove `DISCORD_GUILD_ID` to register commands globally.
+For an already installed app, provision read-only review access and run `npm run inspect -- GUILD_ID` from a protected terminal. Replace the placeholder with one verified ID. The default path makes GET requests only. It verifies app and bot identity and returns role IDs, channel types and parents, raw overwrites, a calculated bot mask, available integration IDs, safety fields and a command plan. No webhooks are fetched. Access to integration metadata can be unavailable. Check the Discord client directly for command overrides, member-specific access, webhook consumers, native safety and onboarding. A permission mask must still be interpreted with channel type, implicit access, hierarchy, screening and 2FA.
 
-## Coordinated deployment
+When Sofra is absent, inspect settings with the owner. Do not invite it as an audit shortcut. No command plan authorizes mutation. After a separate approval only, `npm run inspect -- GUILD_ID --apply-guild-commands` can upsert guild commands. It skips globally served names and refuses a duplicate. Preserve both scope lists, command IDs, definitions and overrides before any authorized cleanup. Decide scope per command. Retiring a global command affects every installation. Never bulk-replace either list. Restored commands may have new IDs and require reapplying overrides.
 
-1. Stop the bot cleanly and back up the SQLite database and welcome JSON. Copy
-   WAL/SHM files too if backing up a running process; prefer a SQLite-aware backup.
-2. Use a persistent disk for `LEVEL_DATABASE_PATH` and `WELCOME_CONFIG_PATH`.
-3. Configure the same Upstash database in both deployments. Keep secrets in
-   deployment variables, never frontend JavaScript or source control.
-4. Configure `SOFRA_WEBSITE_URL`; leave the personal guild override blank unless
-   explicitly wanted. Review optional AI provider/model availability and billing.
-5. Deploy this bot branch first. Run `npm ci`, `npm run check`, and `npm test`.
-6. Deploy the companion Portfolio branch, with the existing OAuth callback.
-   `/sofra` remains the dashboard; `/sofra/about` becomes the public introduction.
-7. Use the staging checklist below before inviting public communities.
+## Minimum permission matrix
 
-Rollback: stop the new bot, restore a known-good code release and database
-backup, then restart. Do not run two bot processes against the same local JSON
-file. The old dashboard can ignore the new fields, but saving old AutoMod forms
-can discard safety settings; roll back both projects together and recheck them.
+Read [Discord permission rules](https://docs.discord.com/developers/topics/permissions) and [application command scopes](https://docs.discord.com/developers/interactions/application-commands). Check every role, channel and member overwrite. Administrator overrides channel restrictions. Remove that grant only after reviewing equivalent feature permissions and testing a staged account. No feature needs Manage Webhooks, Mention Everyone or Administrator.
 
-## Staging acceptance checklist (requires operator credentials)
+| Feature | Actor | Bot access and constraints |
+| --- | --- | --- |
+| Home, Setup, Health | Members can use Home. Setup and Health require owner or Manage Server. | Guild membership, application commands and usable invocation channel. Setup refreshes member and bot roles. Server selection is limited to authorized installations. |
+| Welcome, XP announcements, boosts | Manage Server and access to destination | View Channel, Send Messages, Embed Links. Add Send Messages in Threads if using a thread fallback. |
+| Auto-role, booster role, level rewards | Owner or Manage Server plus Manage Roles and higher role | Manage Roles above assigned role. Reject managed, staff, elevated and private-access grants. Use a dedicated low-privilege participation role. |
+| Logs | Manage Server and destination access | Private text channel, explicit everyone view denial, view/send/embeds. Allow the bot, owner and recognized moderator roles. Add View Audit Log for manual event mirroring. |
+| Tickets | Owner or Manage Server with Manage Channels and Manage Roles. Controls require owner or current ticket staff. | Panel view/send/embeds and Read Message History for verification. Private category with explicit everyone view denial, selected staff, Manage Roles, Manage Channels, view/send/embeds, history and attachments. Administrators always retain access. |
+| Warnings, history, timeouts | Moderate Members and applicable hierarchy | Bot above target. Moderate Members for actual timeouts. Warning DMs are best effort. |
+| Kick, ban, unban | Corresponding native permission and hierarchy | Kick Members or Ban Members. Absence for a ban must be definitive. |
+| Lock, unlock, slowmode | Manage Channels at destination, plus Manage Roles for overwrites | Manage Roles for locking, Manage Channels for slowmode. Existing role-specific channel grants can override an everyone denial. |
+| Purge, announcement, poll | Manage Messages, plus relevant destination access | Purge needs view, history and Manage Messages. Announcements need view/send/embeds. Polls need send and Create Polls. |
+| AutoMod | Manage Server and corresponding enforcement permissions | Manage Messages for deletion. Add Moderate Members for timeouts, Kick or Ban only for selected actions. Start with private log-only mode. |
+| AI | Manage Server, existing public channel and disclosure | View/send, Embed Links and Read Message History. The bot uses incoming messages and a short memory window. Never select support, report or staff channels. |
 
-- Install in two unrelated servers. Confirm settings, XP, warnings, tickets,
-  bypass roles, and moderation actions never cross guild boundaries.
-- Test owner, Manage Server, ordinary member, and recently-demoted staff access.
-- Change a dashboard-managed setting and refresh to see the exact section
-  applied. Separately verify the retained Discord-side operations such as
-  `/ai` and `/ticket` still behave correctly.
-- Pause the bot; after 180 seconds the dashboard must show unknown sync status,
-  not claim the bot is online. Change settings while paused and verify on restart.
-- Disable tickets, restart with Redis unavailable, and click an old panel button:
-  ticket creation must still be rejected. Existing tickets remain intact.
-- Test AutoMod in log-only mode, then enable enforcement deliberately. Verify
-  channel exemptions, bypass roles, duplicate events, edits and role hierarchy.
-- Deny Manage Messages / Moderate Members / Manage Roles separately. Confirm
-  failures are logged and do not crash the bot. Test role deletion and channels.
-- Confirm `/sofra`, the documented compact top-level command set, stale-command
-  cleanup, and Watching status.
-- Review ticket privacy with members who do and do not hold configured staff roles.
-- Test desktop/mobile dashboard, keyboard navigation and reduced-motion settings.
+The gateway requests Guilds, Guild Members, Guild Messages, Guild Moderation and Message Content. Enable privileged Members and Message Content in the developer portal where approved. XP uses metadata. Content powers passive moderation, AI and personal reactions. No presence or DM gateway intent is requested. Outgoing private moderation notices remain available. No global profile changes.
 
-## Known limits / next implementation phase
+## Staged migration and recovery
 
-These are release gates for broad promotion, not completed capabilities:
+1. **Identify the authoritative installation.** Record bot/application IDs, deployed commit or immutable artifact, runtime, lockfile, service unit, mounts, disk capacity and actual writer count. Inventory the website and other jobs. Obtain approval before stopping writers. If independent XP databases exist, freeze and back up each. Reconcile differences by guild with the operator. Never guess an owner or combine balances automatically.
+2. **Capture a rollback set.** After a clean stop, take a SQLite-aware backup and verify `PRAGMA integrity_check`. A raw copy with active WAL writers is unsafe. Keep the welcome JSON, every guild’s shared configuration, command definitions and role/overwrite inventory with the original release. Keep secrets in the existing secret manager. Encrypt the backup and restore it to a different directory. Check per-guild totals, ranks, warning history, pending and active tickets, staff IDs, reward thresholds and lockdown restoration values. Do not proceed without a tested restore.
+3. **Rehearse offline.** Run `npm ci --ignore-scripts`, `npm run check`, `npm test` and `npm audit --omit=dev`. To rehearse schema conversion on a disposable copy, run the following from the repository. It opens only the named local copy. Do not run the gateway against production to test migration.
 
-1. **Configuration conflicts:** task serialization addresses same-process races,
-   but section documents remain last-writer-wins across independent writers.
-   Introduce atomic revision/CAS writes, a durable change journal and field-aware
-   merges before supporting concurrent staff editing at scale. Unsynced local
-   changes can still lose precedence after a process restart during an outage.
-2. **Storage and scaling:** SQLite/JSON is a single-deployment model. Plan shared
-   transactional storage, shard ownership, distributed locks and durable jobs
-   before running multiple hosts. Presence aggregation alone is not sharding
-   infrastructure. Polling costs still grow with guild count.
-3. **Traffic protection:** fingerprint windows are in-memory, bounded and reset
-   on restart. This is anti-spam, not coordinated raid detection or an alt-account
-   classifier. Load-test CPU, memory, moderation latency and false positives.
-4. **API operations:** Discord side effects and Redis writes are not one atomic
-   transaction. Ticket-panel reconciliation needs a durable outbox/idempotency
-   strategy for failures after a Discord write but before configuration commit.
-5. **AI:** optional Gemini chat needs explicit provider/model verification,
-   server opt-in disclosure, per-guild quotas and billing controls before broad
-   access. Do not advertise it as unlimited or as a privately hosted model.
-6. **Privacy:** agree retention/export/deletion rules with the operator. Implement
-   a guild-removal cleanup lifecycle and publish accurate privacy/support/terms
-   pages. Do not guess an operator identity, retention promise or legal policy.
-7. **Operations:** add metrics, error reporting, alerting, backup restoration
-   drills, deployment rollback checks and real load tests.
-8. **Product backlog:** configurable role panels, scheduled announcements,
-   giveaways, reminders, appeals, ticket transcripts, extended case history,
-   localization and native Discord AutoMod integration remain separate work.
+```sh
+node --input-type=module -e "import {LevelStore} from './src/level/store.js'; import {logger} from './src/logger.js'; const s=new LevelStore({filePath:process.argv[1],logger}); await s.init(); if(!s.getHealth().ok) process.exit(1); console.log(s.database.prepare('PRAGMA integrity_check').get()); s.close()" PATH_TO_DISPOSABLE_COPY
+```
 
-## Verification
+4. **Check version 10.** The store creates an adjacent `.before-v10-…sqlite` image before upgrading a nonempty older schema. Temporary free space must cover that image plus the table rebuild and WAL. Migration preserves historical ticket and warning IDs, scopes future numbering to each guild, and adds revision history, writer identity, mirror state and event receipts. A transaction aborts on ambiguous IDs, missing guild columns, invalid structures or unsupported versions. Unknown valid guild records stay in storage, inactive. The original JSON is read as a fallback. New welcome edits are transactional in SQLite. Stop on malformed legacy input. Compare restored data again after migration.
+5. **Choose exactly one writer.** Local locks guard the application on one host and the SQLite path. Coordinated mode also claims `sofra:writer:<applicationId>` in Redis without expiry and binds `sofra:database:<applicationId>` to the database identity. All hosts must share the same durable, non-evicting Redis namespace. A second process or different database must be refused. No automatic failover. Single-host mode cannot coordinate other machines. Never clone an active database to run a replica.
+6. **Verify one installation at a time.** After authorization, approve the original installation first. Check Health and every saved destination. Use a separately authorized staging environment or the mock suite for role, ticket, welcome and AI tests. TwinShift requires independent approval, safety decisions, a valid installation, hierarchy checks, a private support category and staff review. Leave features off until the owner confirms them. Never recreate deleted chat channels or publish missing links automatically.
+7. **Watch for conflicts.** A confirmed Discord save is local and survives restart. The mirror only seeds absent sections with `HSETNX` or updates the previously matched raw value using an atomic comparison. Incoming differences do not execute. The owner can use **Compare website** to import reviewed settings or replace the website section. If the website writes concurrently the owner must refresh. The old website is an independent writer and may have direct Discord actions. Keep those routes disabled until separately audited. AI and command toggles are local. Health reports synchronization state, not website availability.
 
-Local verification for this branch: **141 tests passed**. The runtime syntax
-checks passed, and `npm audit --omit=dev --audit-level=high` reported zero
-vulnerabilities at the time of the check. The companion website passed 52 tests
-and fixture browser smoke tests at desktop (1440px) and mobile (390px) widths.
-Public-page and dashboard screenshots were reviewed at both sizes.
+### Incident handling
 
-Automated tests cover module behavior, persistent storage, permissions, new
-presence aggregation, onboarding guards, non-punitive AutoMod, traffic isolation,
-and synchronization race regressions. Tests do not use production credentials.
-Run `npm test` and the staging checklist; passing unit tests alone is not
-permission to claim a bug-free or million-user-ready service.
+- **Writer unavailable or crash.** A failed ownership check stops the process. Verify every old process is stopped, disable restart loops and check the authoritative disk and Redis namespace. A crash can leave a permanent writer claim. After operator approval, compare the recorded owner with the abandoned claim and remove only that claim atomically. Never clear a live claim or the database binding to force startup. Reconcile changes before restarting one process.
+- **Discord timeouts or uncertain effects.** The client uses rate-limit handling and bounded requests. The event receipt is recorded before an effect and pruned after roughly 24 hours. This favors avoiding repeats. It cannot guarantee delivery. Inspect live state, audit logs and stored IDs before replay. For a pending ticket, check the private category and control message, reconcile the existing channel or release only a proven orphan on a backup-tested copy. Do not blindly recreate a channel, repeat a punishment or purge. An uncommitted panel is inert. After a staff change, review old channel overwrites separately. Existing channels are never bulk rewritten.
+- **Configuration mistake.** Use **History** for a reviewed per-feature restore. Revalidate access before confirmation. A linked ticket and log update records a revision in each section. Restore both if needed. Do not assume an earlier panel still exists.
+- **Release rollback.** Stop and fence all writers. Preserve the new database, JSON, shared snapshots and Discord inventory separately first. Identify post-cutover changes and reconcile or export them with the owner to avoid losing new cases. Restore the matching pre-change code, SQLite copy, JSON and shared state in isolation. Never point old code at schema 10. Verify totals and permissions. The previous release reconciled commands destructively at startup. Disable that path and inspect scope drift before reconnecting. Reopen traffic on one approved writer only after verification. External Discord effects require separate review.
+- **Logging and retention.** Alert on startup/ownership failure, repeated gateway errors, API failures, missing private destinations and disk growth. Set access, export, retention and deletion policies with the owner. Unlisted installations are never purged automatically.
+
+### Release evidence still required
+
+Record the deployed revision and host, two scope lists, actual permissions and overrides, tested backup location and restore counts, app and intent status, and a successful staging smoke test. Include role demotion during a draft, revoked bot access, native screening, member/outsider views of ticket privacy, restart during a pending ticket and a simulated Redis outage. Verify provider availability and notice before AI use. Recheck registration and logs after a restart. Keep operational evidence private.
