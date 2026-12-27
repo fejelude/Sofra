@@ -1,3 +1,4 @@
+import { approvedIds } from "./studios.js";
 import { loadEnvFile } from "node:process";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -5,7 +6,9 @@ import { fileURLToPath } from "node:url";
 const SNOWFLAKE_PATTERN = /^\d{17,20}$/;
 const CONFIG_ENVIRONMENT_KEYS = [
   "DISCORD_TOKEN",
-  "DISCORD_GUILD_ID",
+  "SOFRA_APPROVED_GUILDS",
+  "SOFRA_STORAGE_MODE",
+  "SOFRA_APPLICATION_ID",
   "WELCOME_CONFIG_PATH",
   "LEVEL_DATABASE_PATH",
   "UPSTASH_REDIS_REST_URL",
@@ -89,11 +92,22 @@ export function readRuntimeConfig() {
     );
   }
 
+  const applicationId = optionalSnowflake("SOFRA_APPLICATION_ID");
+  if (!applicationId) throw new Error("Set the reviewed SOFRA_APPLICATION_ID.");
+  if (sharedConfigUrl) {
+    const url = new URL(sharedConfigUrl);
+    if (url.protocol !== "https:" || url.username || url.password || url.origin !== sharedConfigUrl.replace(/\/$/, ""))
+      throw new Error("Use the HTTPS origin of the shared store.");
+  }
+  if (process.env.SOFRA_STORAGE_MODE !== (sharedConfigUrl ? "coordinated" : "single-host"))
+    throw new Error("Confirm the storage mode and matching shared store settings.");
+
   return Object.freeze({
     token,
+    applicationId,
+    approved: approvedIds(process.env.SOFRA_APPROVED_GUILDS),
     websiteUrl: publicWebsiteUrl(),
     personalGuildId: optionalSnowflake("SOFRA_PERSONAL_GUILD_ID"),
-    guildId: optionalSnowflake("DISCORD_GUILD_ID"),
     storePath: configuredPath ? resolve(process.cwd(), configuredPath) : DEFAULT_STORE_PATH,
     levelDatabasePath: configuredLevelDatabasePath
       ? resolve(process.cwd(), configuredLevelDatabasePath)

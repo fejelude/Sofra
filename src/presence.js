@@ -40,7 +40,7 @@ export class PresenceService {
     if (this.updating || !this.client.isReady()) return;
     this.updating = true;
     try {
-      const count = await guildCount(this.client);
+      const count = this.count ? this.count() : await guildCount(this.client);
       this.client.user.setPresence({
         status: "online",
         activities: [{ name: `${count.toLocaleString("en-US")} ${count === 1 ? "server" : "servers"}`, type: ActivityType.Watching }],
