@@ -3,9 +3,17 @@ import { BUILTIN_RULES, CATEGORIES, CONTEXT_EXCEPTIONS, PRESETS } from "./words.
 
 const escape = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const normalizedTerm = (term) => normalizeText(term).spaced;
-const compile = (rule, index) => Object.freeze({ ...rule, id: rule.id ?? `${rule.category}_${index + 1}`, normalized: rule.term ? normalizedTerm(rule.term) : null, regex: rule.pattern ? new RegExp(rule.pattern, "iu") : null });
+function compile(rule, index) {
+  const normalized = rule.term ? normalizedTerm(rule.term) : null;
+  const boundary = normalized
+    ? new RegExp(`(?:^|[^\\p{L}\\p{N}])${escape(normalized).replaceAll(" ", "\\s+")}(?:$|[^\\p{L}\\p{N}])`, "u")
+    : null;
+  return Object.freeze({
+    ...rule, id: rule.id ?? `${rule.category}_${index + 1}`, normalized, boundary,
+    regex: rule.pattern ? new RegExp(rule.pattern, "iu") : null,
+  });
+}
 const BUILTINS = Object.freeze(BUILTIN_RULES.map(compile));
-const boundaryMatch = (text, term) => new RegExp(`(?:^|[^\\p{L}\\p{N}])${escape(term).replaceAll(" ", "\\s+")}(?:$|[^\\p{L}\\p{N}])`, "u").test(text);
 
 export function defaultCategorySettings(preset = "moderate") {
   const enabled = new Set(PRESETS[preset] ?? PRESETS.moderate);
@@ -22,9 +30,11 @@ export function detectContent(content, customWords = [], options = {}) {
   const matches = [];
   for (const rule of [...BUILTINS, ...custom]) {
     if (settings[rule.category]?.enabled === false) continue;
-    const hit = rule.regex ? rule.regex.test(normalized.original) : boundaryMatch(normalized.spaced, rule.normalized) || boundaryMatch(normalized.deobfuscated, rule.normalized);
+    const hit = rule.regex ? rule.regex.test(normalized.original) :
+      rule.boundary?.test(normalized.spaced) || (normalized.deobfuscated !== normalized.spaced && rule.boundary?.test(normalized.deobfuscated));
     if (!hit) continue;
-    if ((CONTEXT_EXCEPTIONS[rule.normalized] ?? []).some((phrase) => normalized.spaced.includes(normalizedTerm(phrase)))) continue;
+    if (Object.hasOwn(CONTEXT_EXCEPTIONS, rule.normalized) &&
+        CONTEXT_EXCEPTIONS[rule.normalized].some((phrase) => normalized.spaced.includes(normalizedTerm(phrase)))) continue;
     if (rule.requiresTarget && !target) continue;
     let confidence = rule.confidence ?? 0.85;
     if (target && ["insults", "sexual_harassment", "threats", "toxic"].includes(rule.category)) confidence += 0.1;
@@ -39,5 +49,8 @@ export function detectContent(content, customWords = [], options = {}) {
 
 export function detectLinks(content) {
   const text = String(content ?? "");
-  return Object.freeze({ invite: /(?:discord(?:app)?\.com\/invite|discord\.gg)\/[\w-]+/iu.test(text), link: /(?:https?:\/\/|www\.)[^\s<>]+/iu.test(text) });
+  // A permitted invite does not exempt other URLs in the same message.
+  const invites = /(?<![\w.-])(?:https?:\/\/)?(?:www\.)?(?:discord(?:app)?\.com\/invite|discord\.gg)\/[\w-]+/giu;
+  const other = text.replace(invites, " ");
+  return Object.freeze({ invite: other !== text, link: /(?:https?:\/\/|www\.)[^\s<>]+/iu.test(other) });
 }

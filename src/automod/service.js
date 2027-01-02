@@ -59,16 +59,17 @@ export class AutomodService {
       for (const map of [this.warningTimes, this.violations, this.logTimes, this.processed]) {
         while (map.size >= 10_000) map.delete(map.keys().next().value);
       }
-      const eventKey = `${message.guild.id}:${message.id}:${fingerprint(message)}`;
+      const digest = fingerprint(message);
+      const eventKey = `${message.guild.id}:${message.id}:${digest}`;
       const seen = this.processed.get(eventKey);
       if (seen && this.now() - seen.time < 300_000) return seen.blocked;
-      const traffic = this.traffic.inspect(message, config);
+      const traffic = this.traffic.inspect(message, config, digest);
       const text = [message.content, ...(message.embeds ?? []).flatMap((embed) => [embed.title, embed.description, embed.footer?.text, ...(embed.fields ?? []).flatMap((field) => [field.name, field.value])])].filter(Boolean).join("\n");
       const categories = { ...defaultCategorySettings(), ...config.categories }; const result = detectContent(text, config.words, { categories, mentionCount: message.mentions?.users?.size ?? 0 }); const links = detectLinks(message.content);
       let kind = null; let tier = result.tier;
       if (traffic) { kind = traffic; tier = 2; }
       else if (links.invite && config.invitesEnabled && !this.hasRole(message.member, config, "invite")) { kind = "invite"; tier = 2; }
-      else if (links.link && config.linksEnabled && !links.invite && !this.hasRole(message.member, config, "link")) { kind = "link"; tier = 3; }
+      else if (links.link && config.linksEnabled && !this.hasRole(message.member, config, "link")) { kind = "link"; tier = 3; }
       else if (result.matched) kind = "content"; else return false;
       const categoryAction = kind === "content" ? (result.actionOverride ?? categories[result.category]?.action ?? "delete_warn") : null;
       if (categoryAction === "ignore") return false;
@@ -97,7 +98,7 @@ export class AutomodService {
       if (warnAllowed && warningRequired && message.channel?.send) { const pool = WARNINGS[kind === "content" ? tier : kind] ?? WARNINGS[2]; await message.channel.send({ content: `<@${message.author.id}> ${mono(message.guild.id) ? "Please follow the server rules." : pool[Math.floor(this.random() * pool.length)]}\n**Reason:** ${CATEGORIES[result.category]?.label ?? `${kind} rule`}`, allowedMentions: { users: [message.author.id], roles: [], repliedUser: false } }); this.warningTimes.set(key, now); }
       const recentLogs = (this.logTimes.get(key) ?? []).filter((time) => now - time < 60_000);
       if (recentLogs.length < 5 || escalated) {
-        recentLogs.push(now); this.logTimes.set(key, recentLogs);
+        recentLogs.push(now); this.logTimes.set(key, recentLogs.slice(-5));
         const redacted = kind === "content" && (CATEGORIES[result.category]?.redact || result.severity >= 4); await this.modLogService?.logAction(message.guild, { action: "automod", moderator: this.client.user, target: message.author, channel: message.channel, reason: `${kind === "content" ? CATEGORIES[result.category]?.label ?? result.category : `${kind} rule`} • Severity ${result.severity ?? tier}`, details: `Message ID: ${message.id}\nRule: ${result.id ?? kind}\nMatched: ${redacted ? "[REDACTED]" : "[content hidden]"}\nAction: ${categoryAction ?? (deleted ? "deleted" : "warning")}${shouldDelete && !deleted ? " • deletion unavailable" : ""}${strike ? ` • strike ${strike.total}` : ""}${escalated ? ` • ${config.timeoutMinutes}m timeout` : ""}`, source: "Sofra automod" });
       }
       return true;

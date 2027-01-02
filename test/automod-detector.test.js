@@ -40,8 +40,16 @@ test("custom words and whitelist overrides are applied without changing defaults
 });
 
 test("Discord invites remain separate from normal links", () => {
+  assert.deepEqual(detectLinks("<https://discord.gg/test>"), { invite: true, link: false });
+  assert.deepEqual(detectLinks("discord.gg/test https://example.com/"), { invite: true, link: true });
+  assert.deepEqual(detectLinks("https://otherdiscord.gg/test"), { invite: false, link: true });
   assert.deepEqual(detectLinks("watch https://youtube.com/x"), { invite: false, link: true });
   assert.deepEqual(detectLinks("join discord.gg/example"), { invite: true, link: false });
+});
+
+test("custom terms handle Object property names and empty normalized text safely", () => {
+  assert.equal(detectContent("constructor", [{ word: "constructor", tier: 1 }]).matched, true);
+  assert.equal(detectContent("", [{ word: "??", tier: 1 }]).matched, false);
 });
 
 test("adding an allowed term to a different violation does not bypass filters",()=>{
