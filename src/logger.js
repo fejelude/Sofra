@@ -1,6 +1,6 @@
 // Never serialize exceptions, provider bodies, file paths, URLs or arbitrary context.
 const fields =
-  /^(guildId|memberId|channelId|roleId|messageId|userId|shardId|guildCount|code|status|geminiHttpStatus|pollMs|healthy)$/;
+  /^(guildId|memberId|channelId|roleId|messageId|userId|shardId|guildCount|code|status|geminiHttpStatus|pollMs|healthy|manageRoles|botAboveRole)$/;
 export function safeContext(context = {}) {
   return Object.fromEntries(
     Object.entries(context).filter(

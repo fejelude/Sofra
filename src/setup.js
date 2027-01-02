@@ -18,6 +18,7 @@ import {
   updateDraft,
 } from "./setup-controls.js";
 import { validate } from "./validate.js";
+import { assignmentTiming } from "./autorole/role.js";
 
 const prefix = "studio:";
 const expired = "This control expired or belongs to another session. Open /sofra → Setup again.";
@@ -106,7 +107,7 @@ export class Setup {
         s.review = false;
         s.publish = false;
         s.notice = content;
-        await i.editReply(this.editor(s));
+        await i.editReply(this.editor(s, { guild: i.guild }));
       } else if (i.deferred) await i.editReply({ content, components: [], embeds: [] });
       else if (!i.replied) await i.reply({ ...ephemeral, content });
     }
@@ -356,7 +357,8 @@ export class Setup {
       );
     }
     const notice = s.notice ? "**" + s.notice + "**\n\n" : "";
-    const hint = hints[s.section] + "\n\n";
+    const timing = s.section === "autorole" ? "\n" + assignmentTiming(context.guild) : "";
+    const hint = hints[s.section] + timing + "\n\n";
     if (!s.review) {
       const buttons = [
         button(s, "check", "Preview", 1),

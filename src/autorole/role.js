@@ -1,4 +1,20 @@
-import { PermissionFlagsBits } from "discord.js";
+import { GuildVerificationLevel, PermissionFlagsBits } from "discord.js";
+import { studio } from "../studios.js";
+
+export const PENDING_ROLE_TTL = 7 * 86_400_000;
+
+export function grantsOnJoin(guild) {
+  return guild.verificationLevel === GuildVerificationLevel.None ||
+    (guild.verificationLevel === GuildVerificationLevel.Low && studio(guild.id)?.grantOnLowVerification === true);
+}
+
+export function assignmentTiming(guild) {
+  if (!grantsOnJoin(guild)) return "After rules screening and the first eligible message Sofra can read.";
+  return "On join, once any rules screening clears." +
+    (guild.verificationLevel === GuildVerificationLevel.Low
+      ? " This role can exempt members from Low verification."
+      : "");
+}
 
 async function resolveBotMember(guild, clientUserId) {
   return guild.members.me ?? guild.members.fetch(clientUserId);

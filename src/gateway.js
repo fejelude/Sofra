@@ -66,15 +66,22 @@ export class Gateway {
         !claimEvent(this.store.database, member.guild.id, "join:" + member.id + ":" + member.joinedTimestamp)
       )
         return;
-      return Promise.all([welcome.handleMemberJoin(member), autorole.observeJoin(member)]);
+      // Track both tasks until completion even when the other one rejects.
+      this.run(() => welcome.handleMemberJoin(member));
+      return autorole.observeJoin(member);
     });
     on(Events.GuildMemberRemove, (member) => {
       if (this.allows(member.guild)) autorole.forget(member);
     });
+    // discord.js emits Available instead of Update when the prior member is
+    // uncached, e.g. screening finishes after a restart.
+    on(Events.GuildMemberAvailable, (member) => {
+      if (this.allows(member.guild)) return autorole.resume(member);
+    });
     on(Events.GuildMemberUpdate, async (old, member) => {
       const guild = member.guild;
       if (!this.allows(guild) || old.guild.id !== guild.id || old.id !== member.id || member.user.bot) return;
-      if (old.pending && member.pending === false) await autorole.resume(member);
+      await autorole.resume(member, false, old);
       if (
         Boolean(old.premiumSinceTimestamp) !== Boolean(member.premiumSinceTimestamp) &&
         claimEvent(
@@ -131,7 +138,7 @@ export class Gateway {
       return;
     const { automod, levels, ai, personal, autorole } = this.services;
     if (await automod.handleMessage(message)) return;
-    if (member && this.store.getAutoRoleConfig(id).enabled) await autorole.resume(member, true);
+    if (member) await autorole.resume(member, true);
     await levels.handleMessage(message);
     if (this.store.getAiConfig(id).channelId === channel.id) {
       if (

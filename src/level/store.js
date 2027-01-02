@@ -386,6 +386,7 @@ export class LevelStore {
           guild_id TEXT NOT NULL, user_id TEXT NOT NULL, joined_at INTEGER NOT NULL,
           role_id TEXT NOT NULL, PRIMARY KEY (guild_id,user_id)
         );
+        CREATE INDEX IF NOT EXISTS pending_roles_joined ON pending_roles(joined_at);
         CREATE TABLE IF NOT EXISTS receipts (
           guild_id TEXT NOT NULL, event TEXT NOT NULL, recorded INTEGER NOT NULL,
           PRIMARY KEY (guild_id, event)
@@ -520,6 +521,18 @@ export class LevelStore {
         DELETE FROM level_role_rewards
         WHERE guild_id = ? AND role_id = ?
       `),
+      queueRole: this.database.prepare(`
+        INSERT INTO pending_roles (guild_id, user_id, joined_at, role_id) VALUES (?, ?, ?, ?)
+        ON CONFLICT(guild_id, user_id) DO UPDATE SET
+          joined_at = excluded.joined_at, role_id = excluded.role_id
+        WHERE excluded.joined_at > pending_roles.joined_at
+      `),
+      pendingRole: this.database.prepare(
+        "SELECT joined_at, role_id FROM pending_roles WHERE guild_id=? AND user_id=?"
+      ),
+      finishRole: this.database.prepare(
+        "DELETE FROM pending_roles WHERE guild_id=? AND user_id=? AND joined_at=? AND role_id=?"
+      ),
       getAutoRole: this.database.prepare(`
         SELECT enabled, role_id
         FROM auto_role_config

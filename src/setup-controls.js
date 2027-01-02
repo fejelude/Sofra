@@ -121,7 +121,7 @@ export const hints = {
   welcome:
     "Select a channel and turn on Welcome. Use {user.mention}, {user.name} or {server.name}. Editing text switches off built-in messages.",
   autorole:
-    "Choose a participation role. Members must finish screening. With verification on, Sofra waits for an eligible message. Roles can bypass Discord verification.",
+    "Choose a participation role for new human members. Existing members are unchanged.",
   booster:
     "Select a custom role and thank-you channel. The role is removed when a boost ends. The XP bonus is independent.",
   levels:
