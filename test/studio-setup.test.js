@@ -423,6 +423,26 @@ test("ticket creation installs explicit private overrides, and a failed reply ca
   assert.equal(deleted, 0);
 });
 
+test("cancelling deletion invalidates the matching ticket confirmation", async (t) => {
+  const { a, store } = await fixture(t);
+  const ticket = { guildId: A, id: 1, status: "open", creatorId: user };
+  store.getTicketByChannel = () => ticket;
+  store.getTicketConfig = () => ({ staffRoleIds: [a.role.id] });
+  const service = new TicketService({ store });
+  service.delete = async () => assert.fail("Cancelled ticket was deleted");
+  let reply;
+  const i = {
+    user: a.actor.user, guild: a.guild, channelId: a.category.id, inGuild: () => true,
+    deferReply: async () => {}, editReply: async (value) => { reply = value; },
+  };
+  await service.confirmDelete(i, ticket);
+  const [confirm, cancel] = reply.components[0].toJSON().components;
+  await service.handleButton({ ...i, customId: cancel.custom_id });
+  assert.match(reply, /cancelled/);
+  await service.handleButton({ ...i, customId: confirm.custom_id });
+  assert.match(reply, /expired/);
+});
+
 test("AI shortcut validates provider and channel and saves only after a private review", async (t) => {
   const { a, run, settings, setup } = await fixture(t);
   const options = { commandName: "ai", options: { getString: () => "channel", getChannel: () => a.channel } };
