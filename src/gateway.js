@@ -13,6 +13,7 @@ export class Gateway {
   constructor({ client, approved, store, settings, services, logger, personalGuildId }) {
     Object.assign(this, { client, approved, store, settings, services, logger, personalGuildId });
     this.active = new Set();
+    this.verifying = new Set();
     this.pending = new Set();
     this.busy = new Set();
     this.stopped = false;
@@ -23,15 +24,30 @@ export class Gateway {
   }
 
   async verify(guild) {
-    if (this.stopped || !guild || !this.approved.includes(guild.id)) return;
+    if (this.stopped || !guild || !this.approved.includes(guild.id) || this.verifying.has(guild.id)) return;
     this.active.delete(guild.id);
-    await Promise.all([
-      guild.fetch(),
-      guild.roles.fetch(),
-      guild.channels.fetch(),
-      guild.members.fetchMe({ force: true }),
-    ]);
-    if (validGuild(this.client, this.approved, guild)) this.active.add(guild.id);
+    this.verifying.add(guild.id);
+    try {
+      await Promise.all([
+        guild.fetch(),
+        guild.roles.fetch(),
+        guild.channels.fetch(),
+        guild.members.fetchMe({ force: true }),
+      ]);
+      if (!this.stopped && validGuild(this.client, this.approved, guild)) this.active.add(guild.id);
+    } finally {
+      this.verifying.delete(guild.id);
+    }
+  }
+
+  // A failed GuildAvailable refresh otherwise leaves dispatch off until restart.
+  recoverInactive() {
+    for (const id of this.approved) {
+      const guild = this.client.guilds.cache.get(id);
+      if (guild?.available && !this.allows(guild) && !this.verifying.has(id)) {
+        this.run(() => this.verify(guild));
+      }
+    }
   }
 
   run(task) {
@@ -111,6 +127,14 @@ export class Gateway {
       autorole.handleRoleDelete(role);
       booster.handleRoleDelete(role);
     });
+    on(Events.ChannelUpdate, (_, channel) => {
+      const guild = channel.guild;
+      if (this.allows(guild, channel.guildId) &&
+          this.store.getAiConfig(guild.id).channelId === channel.id &&
+          !channel.permissionsFor(guild.roles.everyone)?.has(P.ViewChannel)) {
+        ai.forget(guild.id);
+      }
+    });
     on(Events.ChannelDelete, (channel) => {
       if (!this.allows(channel.guild, channel.guildId)) return;
       booster.handleChannelDelete(channel);
@@ -141,16 +165,16 @@ export class Gateway {
     if (member) await autorole.resume(member, true);
     await levels.handleMessage(message);
     if (this.store.getAiConfig(id).channelId === channel.id) {
-      if (
-        !channel.permissionsFor(guild.roles.everyone)?.has(P.ViewChannel) ||
-        !channel
-          .permissionsFor(guild.members.me)
-          ?.has([P.ViewChannel, P.SendMessages, P.ReadMessageHistory]) ||
-        this.store.getTicketByChannel(id, channel.id) ||
-        this.store.getModLogConfig(id).channelId === channel.id
-      )
-        return;
-      if (await ai.handleMessage(message)) return;
+      const canReply = () => {
+        const current = guild.channels.cache.get(channel.id);
+        return this.allows(guild, id) && current?.guildId === id &&
+          current.permissionsFor(guild.roles.everyone)?.has(P.ViewChannel) &&
+          current.permissionsFor(guild.members.me)?.has([P.ViewChannel, P.SendMessages, P.ReadMessageHistory]) &&
+          !this.store.getTicketByChannel(id, channel.id) &&
+          this.store.getModLogConfig(id).channelId !== channel.id;
+      };
+      if (!canReply()) return;
+      if (await ai.handleMessage(message, canReply)) return;
     }
     if (!mono(id) && id === this.personalGuildId && this.settings.read(id, "commands").value.personal)
       await personal.handleMessage(message);

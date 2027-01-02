@@ -157,11 +157,22 @@ test("AI chat prevents duplicate concurrent replies and handles provider failure
 });
 
 test("Gemini response extraction and Discord splitting reject malformed output safely", () => {
+  const parts = [{ thought: true, text: "internal" }, { text: "answer" }];
+  assert.equal(extractGeminiResponse({ candidates: [{ content: { parts } }] }), "answer");
   assert.equal(extractGeminiResponse({ candidates: [{ content: { parts: [{ text: "  hello  " }] } }] }), "hello");
   assert.equal(extractGeminiResponse({ candidates: [{ content: {} }] }), "");
   const chunks = splitDiscordMessage("a".repeat(4_000));
   assert.equal(chunks.length, 3);
   assert.ok(chunks.every((chunk) => chunk.length <= 1_900));
+});
+
+test("AI drops provider output and history if access changes before delivery", async () => {
+  let allowed = true;
+  const { service, message, replies } = fixture();
+  message.channel.sendTyping = async () => { allowed = false; };
+  await service.handleMessage(message, () => allowed);
+  assert.equal(replies.length, 0);
+  assert.equal(service.histories.size, 0);
 });
 
 test("same user in two guilds has independent quotas, history, brand and expiry",async()=>{

@@ -345,6 +345,25 @@ test("no processing for unknown guilds, unverified guilds, foreign channels, dup
   assert.throws(() => approvedIds(""));
 });
 
+test("a failed availability check stays closed until a successful refresh of that approved guild", async (t) => {
+  const { a, b, gateway, makeGuild } = await fixture(t);
+  const unknown = makeGuild(outsider);
+  gateway.active.delete(outsider);
+  let attempts = 0;
+  a.guild.fetch = async () => {
+    if (++attempts === 1) throw new Error("temporary timeout");
+    return a.guild;
+  };
+  await assert.rejects(gateway.verify(a.guild), /timeout/);
+  assert.equal(gateway.allows(a.guild), false);
+  assert.equal(gateway.allows(b.guild), true);
+  gateway.recoverInactive();
+  await Promise.all([...gateway.pending]);
+  assert.equal(gateway.allows(a.guild), true);
+  assert.equal(gateway.allows(unknown.guild), false);
+  assert.equal(attempts, 2);
+});
+
 test("branding covers panels, boosts and XP and logging drops arbitrary context", async (t) => {
   const { a, b } = await fixture(t);
   for (const ctx of [a, b]) {

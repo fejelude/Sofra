@@ -168,6 +168,7 @@ async function ready() {
         .run(Date.now() - PENDING_ROLE_TTL);
       levelStore.database.prepare("DELETE FROM receipts WHERE recorded < ?").run(Date.now() - 86_400_000);
       await writer.verify();
+      gateway.recoverInactive();
     } catch (error) {
       logger.error("WRITER_OR_STORE_UNAVAILABLE", "", error);
       await shutdown(1);
