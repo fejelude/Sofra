@@ -29,11 +29,7 @@ export function welcomeTemplateValues(member) {
 
 export function renderWelcomeTemplate(template, member) {
   const values = welcomeTemplateValues(member);
-  let rendered = String(template);
-
-  for (const placeholder of SUPPORTED_PLACEHOLDERS) {
-    rendered = rendered.replaceAll(placeholder, values[placeholder]);
-  }
-
-  return rendered;
+  // Substitute only placeholders from the template. Names are literal text,
+  // even when they contain replacement tokens or another placeholder.
+  return String(template).replace(/\{(?:user|server)\.\w+\}/g, (key) => values[key] ?? key);
 }
