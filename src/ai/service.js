@@ -114,7 +114,7 @@ export function extractGeminiResponse(payload) {
 
   return cleanContent(
     payload.candidates?.[0]?.content?.parts
-      ?.map((part) => (typeof part?.text === "string" ? part.text : ""))
+      ?.map((part) => (!part?.thought && typeof part?.text === "string" ? part.text : ""))
       .join(""),
   );
 }
@@ -163,7 +163,7 @@ export class SofraAiService {
     return Boolean(this.geminiApiKey);
   }
 
-  async handleMessage(message) {
+  async handleMessage(message, canReply = () => true) {
     if (
       !this.enabled ||
       !message?.inGuild?.() ||
@@ -203,7 +203,7 @@ export class SofraAiService {
     if (/\/webhooks\/|\b(?:password|token|api[_ -]?key)\s*[:=]|mfa\.[\w-]+/i.test(content)) return true;
     this.inFlight.add(key);
     const active = () =>
-      epoch === this.epoch.get(guild) && this.store.getAiConfig(guild).channelId === message.channelId;
+      epoch === this.epoch.get(guild) && this.store.getAiConfig(guild).channelId === message.channelId && canReply();
 
     try {
       const history = this.getHistory(key);

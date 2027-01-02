@@ -3,7 +3,14 @@ import { PermissionFlagsBits as P } from "discord.js";
 // Membership in this registry never enables a guild on its own.
 export const studios = Object.freeze({
   "1540617362477162506": Object.freeze({ name: "itsmefeje Studios", color: 0xf4a7c2, mono: false }),
-  "1586599042194870355": Object.freeze({ name: "TwinShift Studios", color: 0x808080, mono: true }),
+  "1586599042194870355": Object.freeze({
+    name: "TwinShift Studios",
+    color: 0x808080,
+    mono: true,
+    // A role can exempt a member from Low verification. Do not extend this
+    // exception to another installation or to a stricter future setting.
+    grantOnLowVerification: true,
+  }),
 });
 
 export const snowflake = (id) => typeof id === "string" && /^[1-9]\d{16,19}$/.test(id);
@@ -126,7 +133,6 @@ export function safeGrant(guild, role, store) {
 }
 
 export function screened(member) {
-  // pending=false alone cannot establish email/phone verification. A message in
-  // a guild with verification enabled is handled separately by the gateway.
+  // Rules screening and account verification are separate Discord checks.
   return member.pending === false && !member.user.bot && member.joinedTimestamp > 0;
 }

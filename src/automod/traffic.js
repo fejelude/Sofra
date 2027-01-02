@@ -12,16 +12,17 @@ export class TrafficGuard {
     this.members = new Map();
   }
 
-  inspect(message, config) {
+  inspect(message, config, digest) {
     if (!config.spamEnabled) return null;
     const mentions = (message.mentions?.users?.size ?? 0) + (message.mentions?.roles?.size ?? 0);
     if (mentions >= (config.mentionLimit ?? 6) || message.mentions?.everyone) return "mention-spam";
+    if (message.editedTimestamp) return null;
     const key = `${message.guild.id}:${message.author.id}`;
     const now = this.now();
     const history = (this.members.get(key) ?? []).filter((entry) => now - entry.time < 10_000);
     // Edits are re-scanned by the content filter but never counted as new traffic.
     if (history.some((entry) => entry.id === message.id)) return null;
-    const hash = fingerprint(message);
+    const hash = digest ?? fingerprint(message);
     history.push({ id: message.id, hash, time: now });
     this.members.delete(key);
     this.members.set(key, history.slice(-20));

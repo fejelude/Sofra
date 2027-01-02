@@ -224,16 +224,16 @@ export class TicketService {
     else if (action === "close") await this.close(interaction, ticket);
     else if (action === "reopen") await this.reopen(interaction, ticket);
     else if (action === "delete") await this.confirmDelete(interaction, ticket);
-    else if (action === "delete-confirm") {
+    else if (confirmation) {
       const pending = this.confirmations.get(type);
-      this.confirmations.delete(type);
       if (pending?.key !== this.confirmationKey(interaction, ticket) || pending.expires <= Date.now()) {
         await interaction.editReply("This confirmation expired. Review the ticket again.");
         return;
       }
-      await this.delete(interaction, ticket);
-    } else if (action === "delete-cancel") await interaction.editReply("Ticket deletion cancelled.");
-    else await interaction.editReply("That ticket control is no longer supported.");
+      this.confirmations.delete(type);
+      if (action === "delete-cancel") await interaction.editReply("Ticket deletion cancelled.");
+      else await this.delete(interaction, ticket);
+    } else await interaction.editReply("That ticket control is no longer supported.");
   }
 
   async create(interaction, type) {
@@ -463,7 +463,7 @@ export class TicketService {
         .setLabel("Yes, delete permanently")
         .setStyle(ButtonStyle.Danger),
       new ButtonBuilder()
-        .setCustomId("ticket:delete-cancel")
+        .setCustomId("ticket:delete-cancel:" + nonce)
         .setLabel("Cancel")
         .setStyle(ButtonStyle.Secondary),
     );

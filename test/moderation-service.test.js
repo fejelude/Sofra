@@ -135,6 +135,19 @@ function baseInteraction(guild, commandName, options = {}) {
   return { interaction, reply: () => reply };
 }
 
+test("Discord lookup failures are distinct from an absent member or ban", async () => {
+  const { guild, service, user } = fixture();
+  const { interaction, reply } = baseInteraction(guild, "unban", { "user-id": user.id, member: user });
+  const fail = async () => { throw new Error("unavailable"); };
+  guild.bans = { fetch: fail };
+  guild.members.fetch = fail;
+  await assert.rejects(service.unban(interaction), /unavailable/);
+  await assert.rejects(service.resolveTargetMember(interaction), /unavailable/);
+  guild.bans.fetch = async () => { throw Object.assign(new Error(), { code: 10026 }); };
+  await service.unban(interaction);
+  assert.match(reply(), /not currently banned/);
+});
+
 test("warn persists the offense and sends an aesthetic private DM", async () => {
   const current = fixture();
   const { interaction, reply } = baseInteraction(current.guild, "warn", {

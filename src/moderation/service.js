@@ -375,7 +375,10 @@ export class ModerationService {
       return;
     }
     const reason = interaction.options.getString("reason") || "No reason provided";
-    const ban = await interaction.guild.bans.fetch(userId).catch(() => null);
+    const ban = await interaction.guild.bans.fetch(userId).catch((error) => {
+      if (error.code === 10026) return null; // Discord Unknown Ban
+      throw error;
+    });
     if (!ban) {
       await interaction.editReply("That user ID is not currently banned from this server.");
       return;
@@ -518,7 +521,10 @@ export class ModerationService {
 
   async resolveTargetMember(interaction) {
     const user = targetUser(interaction);
-    const member = await interaction.guild.members.fetch({ user: user.id, force: true }).catch(() => null);
+    const member = await interaction.guild.members.fetch({ user: user.id, force: true }).catch((error) => {
+      if (error.code === 10007) return null;
+      throw error;
+    });
     if (!member) {
       await interaction.editReply("That user is not currently a member of this server.");
     }

@@ -23,6 +23,12 @@ function memberFixture() {
   };
 }
 
+test("names containing replacement tokens and placeholders stay literal", () => {
+  const member = memberFixture();
+  member.user.username = "$& {server.name}";
+  assert.equal(renderWelcomeTemplate("{user.name}", member), welcomeTemplateValues(member)["{user.name}"]);
+});
+
 test("renderer safely replaces every supported placeholder", () => {
   const member = memberFixture();
   const values = welcomeTemplateValues(member);

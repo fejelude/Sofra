@@ -1,5 +1,6 @@
 import { EmbedBuilder, MessageFlags, PermissionFlagsBits } from "discord.js";
-import { fetchConfiguredRole, inspectAutoRole } from "./role.js";
+import { fetchConfiguredRole, grantsOnJoin, inspectAutoRole, PENDING_ROLE_TTL } from "./role.js";
+import { safeGrant, screened } from "../studios.js";
 
 const SOFRA_PINK = 0xf4a7c2;
 
@@ -7,7 +8,9 @@ function yesOrNo(value) {
   return value ? "✅ Yes" : "❌ No";
 }
 
-import { safeGrant, screened } from "../studios.js";
+function eligible(member, participated) {
+  return screened(member) && (participated || grantsOnJoin(member.guild));
+}
 
 export class AutoRoleService {
   constructor({ client, store, logger }) {
@@ -32,8 +35,8 @@ export class AutoRoleService {
       }
 
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-      if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
-        await interaction.editReply("You need **Manage Server** permission to configure Sofra’s auto-role.");
+      if (!interaction.memberPermissions?.has([PermissionFlagsBits.ManageGuild, PermissionFlagsBits.ManageRoles])) {
+        await interaction.editReply("You need **Manage Server** and **Manage Roles** to configure Sofra’s auto-role.");
         return true;
       }
 
@@ -83,6 +86,7 @@ export class AutoRoleService {
       return;
     }
 
+    if (!safeGrant(interaction.guild, role, this.store)) return interaction.editReply("Choose a safe participation role.");
     this.store.setAutoRole(interaction.guild.id, role.id);
     await interaction.editReply(`🎀 Auto-role saved as ${role}. Run \`/autorole enable\` when you’re ready.`);
   }
@@ -104,6 +108,7 @@ export class AutoRoleService {
       return;
     }
 
+    if (!safeGrant(interaction.guild, role, this.store)) return interaction.editReply("Choose a safe participation role.");
     this.store.setAutoRoleEnabled(interaction.guild.id, true);
     await interaction.editReply(`🩷 Auto-role is now **enabled**. New members will receive ${role}.`);
   }
@@ -129,6 +134,8 @@ export class AutoRoleService {
     }
 
     const member = await interaction.guild.members.fetch(interaction.user.id);
+    if (!screened(member) || !safeGrant(interaction.guild, role, this.store))
+      return interaction.editReply("Finish screening and choose a safe participation role.");
     if (member.roles.cache.has(role.id)) {
       await interaction.editReply(`🌸 Test successful— you already have ${role}, and Sofra can manage it.`);
       return;
@@ -151,7 +158,7 @@ export class AutoRoleService {
       role,
       clientUserId: this.client.user.id,
     });
-    const valid = health.ok && inspection.valid;
+    const valid = health.ok && inspection.valid && safeGrant(interaction.guild, role, this.store);
 
     const embed = new EmbedBuilder()
       .setColor(valid ? SOFRA_PINK : 0xe4a067)
@@ -184,7 +191,7 @@ export class AutoRoleService {
         },
         {
           name: "✦ Configuration Valid",
-          value: `${yesOrNo(valid)} — ${health.ok ? inspection.reason : health.message}`,
+          value: `${yesOrNo(valid)} — ${!health.ok ? health.message : inspection.valid && !valid ? "Choose a safe participation role." : inspection.reason}`,
           inline: false,
         },
         {
@@ -200,50 +207,52 @@ export class AutoRoleService {
   }
 
   async observeJoin(member) {
+    if (!this.store.getHealth().ok || member.user.bot || !member.joinedTimestamp) return;
     const config = this.store.getAutoRoleConfig(member.guild.id);
-    if (!config.enabled || !config.roleId || member.user.bot || !member.joinedTimestamp) return;
-    this.store.database
-      .prepare("INSERT OR REPLACE INTO pending_roles VALUES (?,?,?,?)")
-      .run(member.guild.id, member.id, member.joinedTimestamp, config.roleId);
+    if (!config.enabled || !config.roleId) return;
+    const { changes } = this.store.statements.queueRole.run(
+      member.guild.id, member.id, member.joinedTimestamp, config.roleId,
+    );
+    if (!changes) return;
+    if (!eligible(member, false) && !member.roles.cache.has(config.roleId)) {
+      this.logger.info(
+        screened(member) ? "AUTOROLE_WAITING_FOR_MESSAGE" : "AUTOROLE_WAITING_FOR_SCREENING",
+        "", { guildId: member.guild.id, roleId: config.roleId },
+      );
+    }
     await this.resume(member);
   }
 
   forget(member) {
-    this.store.database
-      .prepare("DELETE FROM pending_roles WHERE guild_id=? AND user_id=?")
-      .run(member.guild.id, member.id);
+    const grant = this.store.statements.pendingRole.get(member.guild.id, member.id);
+    if (grant && (!member.joinedTimestamp || grant.joined_at === member.joinedTimestamp)) {
+      this.store.statements.finishRole.run(member.guild.id, member.id, grant.joined_at, grant.role_id);
+    }
   }
 
   // Existing members and previously removed roles must never be swept back in
   // just because someone typed a message after a configuration change.
-  async resume(member, participated = false) {
-    if (!screened(member) || (member.guild.verificationLevel !== 0 && !participated)) return;
-    const grant = this.store.database
-      .prepare("SELECT * FROM pending_roles WHERE guild_id=? AND user_id=?")
-      .get(member.guild.id, member.id);
-    if (!grant) return;
+  async resume(member, participated = false, previous = null) {
+    if (!this.store.getHealth().ok || member.user.bot || !member.joinedTimestamp) return;
+    const id = member.guild.id;
+    const grant = this.store.statements.pendingRole.get(id, member.id);
+    if (!grant || grant.joined_at !== member.joinedTimestamp) return;
+    // A manual grant (or its subsequent removal) settles this exact join,
+    // including while we are waiting for screening or participation.
     if (
-      grant.joined_at !== member.joinedTimestamp ||
-      this.store.getAutoRoleConfig(member.guild.id).roleId !== grant.role_id
-    )
-      return;
-    if (member.roles.cache.has(grant.role_id) || (await this.handleMemberJoin(member, { participated }))) {
-      this.store.database
-        .prepare("DELETE FROM pending_roles WHERE guild_id=? AND user_id=? AND joined_at=? AND role_id=?")
-        .run(member.guild.id, member.id, grant.joined_at, grant.role_id);
+      grant.joined_at < Date.now() - PENDING_ROLE_TTL ||
+      member.roles.cache.has(grant.role_id) ||
+      (previous?.joinedTimestamp === grant.joined_at && previous.roles.cache.has(grant.role_id)) ||
+      ((!previous || previous.pending !== false) && await this.handleMemberJoin(member, { participated, grant }))
+    ) {
+      this.store.statements.finishRole.run(id, member.id, grant.joined_at, grant.role_id);
     }
   }
 
-  async handleMemberJoin(member, { participated = false } = {}) {
-    if (
-      !this.store.getHealth().ok ||
-      !screened(member) ||
-      (member.guild.verificationLevel !== 0 && !participated)
-    ) {
-      return;
-    }
+  async handleMemberJoin(member, { participated = false, grant } = {}) {
+    if (!this.store.getHealth().ok || !eligible(member, participated)) return;
 
-    const key = `${member.guild.id}:${member.id}`;
+    const key = `${member.guild.id}:${member.id}:${member.joinedTimestamp}`;
     if (this.inFlightMembers.has(key)) {
       return;
     }
@@ -251,7 +260,8 @@ export class AutoRoleService {
     this.inFlightMembers.add(key);
     try {
       const config = this.store.getAutoRoleConfig(member.guild.id);
-      if (!config.enabled || !config.roleId || member.roles.cache.has(config.roleId)) {
+      if (!config.enabled || !config.roleId || (grant && config.roleId !== grant.role_id) ||
+          member.roles.cache.has(config.roleId)) {
         return;
       }
 
@@ -263,20 +273,29 @@ export class AutoRoleService {
       });
       if (!inspection.valid || !safeGrant(member.guild, role, this.store)) {
         this.logger.warn(
-          "AUTOROLE_SKIPPED_INVALID_CONFIG",
+          inspection.valid ? "AUTOROLE_UNSAFE_ROLE" : "AUTOROLE_SKIPPED_INVALID_CONFIG",
           "A new member could not receive auto-role because the configuration is invalid.",
           {
             guildId: member.guild.id,
             memberId: member.id,
             roleId: config.roleId,
-            reason: inspection.reason,
+            manageRoles: inspection.manageRoles,
+            botAboveRole: inspection.botAboveRole,
           },
         );
         return;
       }
 
       const latest = this.store.getAutoRoleConfig(member.guild.id);
-      if (!latest.enabled || latest.roleId !== role.id || !screened(member)) return;
+      if (!latest.enabled || latest.roleId !== role.id || !eligible(member, participated)) return;
+      // A leave, manual assignment or configuration change may have happened
+      // while Discord was resolving the role. Never act on a replacement join.
+      if (grant) {
+        const current = this.store.statements.pendingRole.get(member.guild.id, member.id);
+        if (current?.joined_at !== grant.joined_at || current.role_id !== grant.role_id ||
+            member.joinedTimestamp !== grant.joined_at || grant.joined_at < Date.now() - PENDING_ROLE_TTL) return;
+      }
+      if (member.roles.cache.has(role.id)) return true;
       await member.roles.add(role, "Sofra automatic role for a new member");
       this.logger.info("AUTOROLE_ASSIGNED", "The configured auto-role was assigned to a new member.", {
         guildId: member.guild.id,

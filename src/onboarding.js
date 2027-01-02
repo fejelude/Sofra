@@ -8,7 +8,8 @@ import {
   SlashCommandBuilder,
 } from "discord.js";
 
-import { authority, mono } from "./studios.js";
+import { authority, mono, safeGrant } from "./studios.js";
+import { assignmentTiming, fetchConfiguredRole, inspectAutoRole, PENDING_ROLE_TTL } from "./autorole/role.js";
 
 const SOFRA_PINK = 0xf4a7c2;
 const CONTROL_PREFIX = "sofra:onboarding:";
@@ -86,6 +87,20 @@ export class OnboardingService {
     return true;
   }
 
+  async autoRoleHealth(guild) {
+    const config = this.store.getAutoRoleConfig(guild.id);
+    if (!config.enabled) return "Off. Enable in Setup → Auto-role.";
+    const role = await fetchConfiguredRole(guild, config.roleId);
+    const inspection = await inspectAutoRole({ guild, role, clientUserId: this.client.user.id });
+    if (!inspection.valid) return inspection.reason;
+    if (!safeGrant(guild, role, this.store))
+      return "Blocked. Check staff roles, AutoMod exemptions, elevated permissions and private channel access.";
+    const { count } = this.store.database.prepare(
+      "SELECT COUNT(*) AS count FROM pending_roles WHERE guild_id=? AND role_id=? AND joined_at>=?"
+    ).get(guild.id, role.id, Date.now() - PENDING_ROLE_TTL);
+    return `<@&${role.id}> · ${assignmentTiming(guild)}\nPending joins: ${count}`;
+  }
+
   async buildView(interaction, view) {
     const embed = new EmbedBuilder()
       .setColor(SOFRA_PINK)
@@ -119,6 +134,10 @@ export class OnboardingService {
             value: storage?.ok ? "Available" : "Unavailable — contact the bot operator",
           },
           { name: "Dashboard sync", value: dashboardSync },
+          {
+            name: "Auto-role",
+            value: storage?.ok ? await this.autoRoleHealth(interaction.guild) : "Storage unavailable.",
+          },
           {
             name: "Permissions",
             value: permissions

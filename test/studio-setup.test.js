@@ -1,4 +1,7 @@
 import { AutoRoleService } from "../src/autorole/service.js";
+import { OnboardingService } from "../src/onboarding.js";
+import { EventEmitter } from "node:events";
+import { Events } from "discord.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { ChannelType as T, PermissionFlagsBits as P, PermissionsBitField as Bits } from "discord.js";
@@ -342,6 +345,25 @@ test("no processing for unknown guilds, unverified guilds, foreign channels, dup
   assert.throws(() => approvedIds(""));
 });
 
+test("a failed availability check stays closed until a successful refresh of that approved guild", async (t) => {
+  const { a, b, gateway, makeGuild } = await fixture(t);
+  const unknown = makeGuild(outsider);
+  gateway.active.delete(outsider);
+  let attempts = 0;
+  a.guild.fetch = async () => {
+    if (++attempts === 1) throw new Error("temporary timeout");
+    return a.guild;
+  };
+  await assert.rejects(gateway.verify(a.guild), /timeout/);
+  assert.equal(gateway.allows(a.guild), false);
+  assert.equal(gateway.allows(b.guild), true);
+  gateway.recoverInactive();
+  await Promise.all([...gateway.pending]);
+  assert.equal(gateway.allows(a.guild), true);
+  assert.equal(gateway.allows(unknown.guild), false);
+  assert.equal(attempts, 2);
+});
+
 test("branding covers panels, boosts and XP and logging drops arbitrary context", async (t) => {
   const { a, b } = await fixture(t);
   for (const ctx of [a, b]) {
@@ -420,6 +442,26 @@ test("ticket creation installs explicit private overrides, and a failed reply ca
   assert.equal(deleted, 0);
 });
 
+test("cancelling deletion invalidates the matching ticket confirmation", async (t) => {
+  const { a, store } = await fixture(t);
+  const ticket = { guildId: A, id: 1, status: "open", creatorId: user };
+  store.getTicketByChannel = () => ticket;
+  store.getTicketConfig = () => ({ staffRoleIds: [a.role.id] });
+  const service = new TicketService({ store });
+  service.delete = async () => assert.fail("Cancelled ticket was deleted");
+  let reply;
+  const i = {
+    user: a.actor.user, guild: a.guild, channelId: a.category.id, inGuild: () => true,
+    deferReply: async () => {}, editReply: async (value) => { reply = value; },
+  };
+  await service.confirmDelete(i, ticket);
+  const [confirm, cancel] = reply.components[0].toJSON().components;
+  await service.handleButton({ ...i, customId: cancel.custom_id });
+  assert.match(reply, /cancelled/);
+  await service.handleButton({ ...i, customId: confirm.custom_id });
+  assert.match(reply, /expired/);
+});
+
 test("AI shortcut validates provider and channel and saves only after a private review", async (t) => {
   const { a, run, settings, setup } = await fixture(t);
   const options = { commandName: "ai", options: { getString: () => "channel", getChannel: () => a.channel } };
@@ -481,6 +523,113 @@ test("only observed eligible joins receive a deferred role, once and only in tha
   await service.resume(a.actor, true);
   await service.resume(a.actor, true);
   assert.deepEqual(grants, [a.role.id]);
+});
+
+async function roleGateway(t) {
+  const { a, b, gateway, store, run } = await fixture(t);
+  const events = new EventEmitter();
+  const client = gateway.client;
+  client.on = events.on.bind(events);
+  const logger = gateway.logger;
+  const autorole = new AutoRoleService({ client, store, logger });
+  const health = new OnboardingService({ client, store, logger });
+  const grants = [];
+  for (const ctx of [a, b]) {
+    ctx.guild.verificationLevel = 1;
+    ctx.actor.joinedTimestamp = Date.now();
+    ctx.guild.channels.cache.clear();
+    ctx.actor.roles.add = async (role) => grants.push(role.id);
+    store.setAutoRole(ctx.guild.id, ctx.role.id);
+    store.setAutoRoleEnabled(ctx.guild.id, true);
+  }
+  Object.assign(gateway.services, {
+    autorole,
+    welcome: { async handleMemberJoin() { throw new Error("Welcome unavailable"); } },
+    levels: { async handleMessage() {} },
+    automod: { async handleMessage() { return false; } },
+  });
+  gateway.attach();
+  const emit = async (event, ...args) => {
+    events.emit(event, ...args);
+    await Promise.all([...gateway.pending]);
+  };
+  return { a, b, gateway, store, run, emit, grants, health, autorole };
+}
+
+test("TwinShift at Low grants immediately even if welcome fails, without changing the other studio", async (t) => {
+  const { a, b, emit, grants, health, run } = await roleGateway(t);
+  await emit(Events.GuildMemberAdd, a.actor);
+  await emit(Events.GuildMemberAdd, b.actor);
+  await emit(Events.GuildMemberAdd, b.actor);
+  assert.deepEqual(grants, [b.role.id]);
+  assert.match(await health.autoRoleHealth(b.guild), /On join.*Low verification.*\nPending joins: 0/);
+  assert.match(await health.autoRoleHealth(a.guild), /first eligible message.*\nPending joins: 1/);
+  const editor = await run(b, control(await run(b), "section"), ["autorole"]);
+  assert.match(editor.embeds[0].description, /On join/);
+  await emit(Events.MessageCreate, {
+    guild: a.guild, guildId: A, member: a.actor, channel: a.channel, id: other, author: a.actor.user,
+  });
+  assert.deepEqual(grants, [b.role.id, a.role.id]);
+});
+
+test("TwinShift waits for screening, resumes uncached members and respects stronger verification", async (t) => {
+  const { b, emit, grants, autorole } = await roleGateway(t);
+  const member = b.actor;
+  member.pending = true;
+  await emit(Events.GuildMemberAdd, member);
+  await autorole.resume(member, true);
+  assert.deepEqual(grants, []);
+  member.pending = false;
+  await emit(Events.GuildMemberUpdate, { ...member, pending: true }, member);
+  assert.deepEqual(grants, [b.role.id]);
+  member.joinedTimestamp++;
+  member.pending = true;
+  await emit(Events.GuildMemberAdd, member);
+  member.pending = false;
+  await emit(Events.GuildMemberAvailable, member);
+  assert.equal(grants.length, 2);
+  member.joinedTimestamp++;
+  b.guild.verificationLevel = 2;
+  await emit(Events.GuildMemberAdd, member);
+  assert.equal(grants.length, 2);
+  await autorole.resume(member, true);
+  assert.equal(grants.length, 3);
+});
+
+test("pending joins expire at use and cannot undo manual grants or a newer rejoin", async (t) => {
+  const { a, b, emit, grants, autorole } = await roleGateway(t);
+  await emit(Events.GuildMemberAdd, a.actor);
+  a.actor.roles.cache.set(a.role.id, a.role);
+  await emit(Events.GuildMemberUpdate, a.actor, a.actor);
+  a.actor.roles.cache.clear();
+  await autorole.resume(a.actor, true);
+  b.actor.joinedTimestamp -= 8 * 86400000;
+  await emit(Events.GuildMemberAdd, b.actor);
+  assert.deepEqual(grants, []);
+  const old = { ...a.actor };
+  a.actor.joinedTimestamp++;
+  await emit(Events.GuildMemberAdd, a.actor);
+  await emit(Events.GuildMemberRemove, old);
+  await autorole.observeJoin(old);
+  await autorole.resume(a.actor, true);
+  assert.deepEqual(grants, [a.role.id]);
+});
+
+test("leaving during permission checks, a role promotion and a private overwrite all prevent grants", async (t) => {
+  const { b, emit, grants, autorole, health } = await roleGateway(t);
+  const joining = autorole.observeJoin(b.actor);
+  autorole.forget(b.actor);
+  await joining;
+  b.actor.joinedTimestamp++;
+  b.bot.roles.highest.comparePositionTo = () => 0;
+  await emit(Events.GuildMemberAdd, b.actor);
+  assert.match(await health.autoRoleHealth(b.guild), /above/);
+  b.bot.roles.highest.comparePositionTo = () => 1;
+  b.category.permissionsFor = () => new Bits();
+  b.guild.channels.cache.set(b.category.id, b.category);
+  await autorole.resume(b.actor, true);
+  assert.match(await health.autoRoleHealth(b.guild), /Blocked/);
+  assert.deepEqual(grants, []);
 });
 
 test("AutoMod and all non-publishing settings round trip through saved per-guild sections", async (t) => {

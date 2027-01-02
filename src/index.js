@@ -1,5 +1,6 @@
 import { Client, Events, GatewayIntentBits, Partials } from "discord.js";
 import { AutoRoleService } from "./autorole/service.js";
+import { PENDING_ROLE_TTL } from "./autorole/role.js";
 import { AutomodService } from "./automod/service.js";
 import { SofraAiService } from "./ai/service.js";
 import { BoosterService } from "./booster/service.js";
@@ -164,9 +165,10 @@ async function ready() {
       aiService.pruneHistories();
       levelStore.database
         .prepare("DELETE FROM pending_roles WHERE joined_at < ?")
-        .run(Date.now() - 7 * 86_400_000);
+        .run(Date.now() - PENDING_ROLE_TTL);
       levelStore.database.prepare("DELETE FROM receipts WHERE recorded < ?").run(Date.now() - 86_400_000);
       await writer.verify();
+      gateway.recoverInactive();
     } catch (error) {
       logger.error("WRITER_OR_STORE_UNAVAILABLE", "", error);
       await shutdown(1);

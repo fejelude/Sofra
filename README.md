@@ -14,6 +14,8 @@ The supported registry contains itsmefeje Studios and TwinShift Studios. An oper
 6. **AI chat** is optional. Explain Google Gemini processing to members first. Use an existing public channel reserved for the purpose. Disabling AI clears the bot’s in-memory context for this server. The editor never creates a chat channel.
 7. **Commands & reactions** controls individual commands, including moderation, announcements, polls and memes. Personal name reactions require additional operator opt-in at the original studio.
 
+**Auto-role timing** depends on Discord’s verification level. TwinShift Studios grants the configured role on join at None or Low. When rules screening is pending, Sofra waits for it to clear. At Low, assigning a role can exempt a member from Discord’s account verification requirement. At Medium or higher, and at Low in the original studio, Sofra still waits for an eligible message it can read. Use `/sofra` → **Health** for the active policy, role checks and pending count. Keep Manage Roles enabled with Sofra above the target role.
+
 Drafts are private, bound to the manager and server, and expire after ten minutes or a restart. **Discard** reloads saved values. **History** shows the ten latest revisions for this feature. Select a prior state, review it and confirm to create a new revision. This restores configuration only. It cannot undo an announcement, punishment, role assignment or deleted channel. A stale edit is rejected. Reopen Setup to load current values.
 
 ### Welcome placeholders
